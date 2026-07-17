@@ -189,12 +189,32 @@ write_dashboard_assets() {
       font-size: 1.1rem;
       color: var(--text);
     }
-    iframe {
+    .player {
+      position: relative;
       width: 100%;
       aspect-ratio: 16 / 9;
-      border: 0;
       border-radius: 0.8rem;
+      overflow: hidden;
       background: #000;
+    }
+    .player video,
+    iframe {
+      width: 100%;
+      height: 100%;
+      border: 0;
+      background: #000;
+    }
+    .player-status {
+      position: absolute;
+      inset: auto 0 0 0;
+      padding: 0.65rem 0.8rem;
+      background: linear-gradient(180deg, transparent 0%, rgba(0, 0, 0, 0.78) 100%);
+      color: #f6fbff;
+      font-size: 0.85rem;
+      pointer-events: none;
+    }
+    .player-status[data-state="hidden"] {
+      display: none;
     }
     .card-links {
       display: flex;
@@ -229,7 +249,7 @@ write_dashboard_assets() {
         <a href="/telemetry/current.json" target="_blank" rel="noreferrer">Telemetry JSON</a>
         <a href="/playlist.m3u" target="_blank" rel="noreferrer">RTSP Playlist</a>
       </div>
-      <p class="hint">Each tile below embeds the MediaMTX HLS page for the channel. For NVR apps, Home Assistant, VLC, or ffplay, use the RTSP links shown inside each card.</p>
+      <p class="hint">Each tile below prefers direct HLS playback on browsers with native support and falls back to the MediaMTX HLS page elsewhere. For NVR apps, Home Assistant, VLC, or ffplay, use the RTSP links shown inside each card.</p>
     </section>
     <section class="grid" id="grid"></section>
   </main>
@@ -241,20 +261,99 @@ write_dashboard_assets() {
     const webRtcEnabled = ${WEBRTC_ENABLED};
     const webRtcPort = ${WEBRTC_PORT};
     const grid = document.getElementById("grid");
+    const supportsNativeHls = (() => {
+      const video = document.createElement("video");
+      return Boolean(
+        video.canPlayType("application/vnd.apple.mpegurl") ||
+        video.canPlayType("application/x-mpegURL"),
+      );
+    })();
+
+    const setStatus = (node, message) => {
+      if (!message) {
+        node.textContent = "";
+        node.dataset.state = "hidden";
+        return;
+      }
+      node.textContent = message;
+      node.dataset.state = "visible";
+    };
+
+    const createNativeHlsPlayer = (container, playlistUrl, channelLabel) => {
+      const video = document.createElement("video");
+      const status = document.createElement("div");
+      status.className = "player-status";
+      status.dataset.state = "hidden";
+
+      video.controls = true;
+      video.autoplay = true;
+      video.muted = true;
+      video.playsInline = true;
+      video.setAttribute("aria-label", channelLabel + " live stream");
+
+      video.addEventListener("loadeddata", () => {
+        setStatus(status, "");
+      });
+
+      video.addEventListener("error", () => {
+        setStatus(status, "Playback error. Open the HLS page for this channel.");
+      });
+
+      video.addEventListener("stalled", () => {
+        setStatus(status, "Stream stalled. Retrying…");
+      });
+
+      video.addEventListener("waiting", () => {
+        setStatus(status, "Waiting for live video…");
+      });
+
+      video.addEventListener("playing", () => {
+        setStatus(status, "");
+      });
+
+      video.src = playlistUrl;
+      const playPromise = video.play();
+      if (playPromise && typeof playPromise.catch === "function") {
+        playPromise.catch(() => {
+          setStatus(status, "Autoplay blocked. Use controls to start playback.");
+        });
+      }
+
+      container.appendChild(video);
+      container.appendChild(status);
+    };
+
+    const createIframePlayer = (container, hlsUrl, channelLabel) => {
+      const iframe = document.createElement("iframe");
+      iframe.loading = "lazy";
+      iframe.src = hlsUrl + "?controls=1&muted=1&autoplay=1&playsinline=1";
+      iframe.title = channelLabel;
+      container.appendChild(iframe);
+    };
 
     for (let ch = 1; ch <= maxChannels; ch += 1) {
       const hlsUrl = "http://" + host + ":" + hlsPort + "/ch" + ch;
+      const playlistUrl = hlsUrl + "/index.m3u8";
       const rtspUrl = "rtsp://" + host + ":" + rtspPort + "/ch" + ch;
       const webRtcUrl = "http://" + host + ":" + webRtcPort + "/ch" + ch;
       const card = document.createElement("article");
+      const player = document.createElement("div");
+      const channelLabel = "Channel " + ch;
       card.className = "card";
+      player.className = "player";
       card.innerHTML =
-        '<div class="card-header"><h2>Channel ' + ch + '</h2><code>' + rtspUrl + '</code></div>' +
-        '<iframe loading="lazy" src="' + hlsUrl + '" title="Channel ' + ch + '"></iframe>' +
+        '<div class="card-header"><h2>' + channelLabel + '</h2><code>' + rtspUrl + '</code></div>' +
         '<div class="card-links">' +
         '<a href="' + hlsUrl + '" target="_blank" rel="noreferrer">Open HLS page</a>' +
+        '<a href="' + playlistUrl + '" target="_blank" rel="noreferrer">Open HLS playlist</a>' +
         (webRtcEnabled ? '<a href="' + webRtcUrl + '" target="_blank" rel="noreferrer">Open WebRTC page</a>' : '') +
         "</div>";
+      if (supportsNativeHls) {
+        createNativeHlsPlayer(player, playlistUrl, channelLabel);
+      } else {
+        createIframePlayer(player, hlsUrl, channelLabel);
+      }
+      card.insertBefore(player, card.querySelector(".card-links"));
       grid.appendChild(card);
     }
   </script>
