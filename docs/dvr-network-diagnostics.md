@@ -137,12 +137,3 @@ Observed fields below preserve protocol shape while redacting device-specific in
 | `CustomMode` | `14` | Numeric mode/capability code. Exact semantics are not derived here. |
 | `Privilege` | `Menu`, `Backup`, `Playback`, `Ptz`, `RecStop`, `ScheStop`, `System`, `Disk`, `Account`, `Time` | Explicit privilege set returned to the client. |
 
-## Out Of Scope
-
-This note intentionally does not analyze:
-
-- The `monitor.cgi` HTTP request parameters beyond noting that it follows the diagnostic calls
-- The binary preamble returned by `monitor.cgi`
-- The `H26C` media payload carried after the `monitor.cgi` setup
-
-Those belong in a separate stream-format note or parser-oriented pass.
