@@ -1,0 +1,8 @@
+/target
+.env
+/data
+.DS_Store
+*.pcap
+*.pcapng
+/bin/mediamtx
+/bin/mediamtx.exe

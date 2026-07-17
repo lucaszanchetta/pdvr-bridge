@@ -1,0 +1,12 @@
+[package]
+name = "pdvr-demux-rs"
+version = "0.1.0"
+edition = "2021"
+description = "Demux and rebroadcast Digimerge / FLIR PDVR monitor.cgi streams into modern RTSP, HLS, and optional WebRTC outputs."
+readme = "README.md"
+rust-version = "1.78"
+license-file = "LICENSE"
+keywords = ["dvr", "rtsp", "h264", "surveillance", "flir"]
+categories = ["command-line-utilities", "multimedia::video"]
+
+[dependencies]

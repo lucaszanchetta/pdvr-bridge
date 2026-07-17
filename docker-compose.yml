@@ -1,0 +1,14 @@
+services:
+  pdvr:
+    build:
+      context: .
+    image: pdvr-demux-rs:local
+    container_name: pdvr-demux-rs
+    restart: unless-stopped
+    env_file:
+      - ${PDVR_ENV_FILE:-.env}
+    ports:
+      - "${RTSP_PORT:-8554}:8554"
+      - "${HLS_PORT:-8888}:8888"
+    volumes:
+      - ./data:/var/lib/pdvr

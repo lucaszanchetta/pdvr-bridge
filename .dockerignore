@@ -1,0 +1,8 @@
+.DS_Store
+.env
+.git
+*.pcap
+*.pcapng
+bin/mediamtx*
+data
+target

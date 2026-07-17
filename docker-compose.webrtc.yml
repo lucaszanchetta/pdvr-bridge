@@ -1,0 +1,7 @@
+services:
+  pdvr:
+    environment:
+      WEBRTC_ENABLED: "1"
+    ports:
+      - "${WEBRTC_PORT:-8889}:8889"
+      - "${WEBRTC_UDP_PORT:-8189}:8189/udp"

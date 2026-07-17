@@ -1,0 +1,6 @@
+services:
+  pdvr:
+    environment:
+      API_ENABLED: "1"
+    ports:
+      - "${API_PORT:-9997}:9997"

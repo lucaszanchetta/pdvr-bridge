@@ -1,0 +1,34 @@
+ffmpeg:
+
+stream:
+
+camera:
+  - platform: ffmpeg
+    name: Front Door Live
+    input: rtsp://REPLACE_WITH_REBROADCAST_HOST:8554/ch1
+    extra_arguments: -rtsp_transport tcp -fflags nobuffer -flags low_delay
+
+  - platform: ffmpeg
+    name: Driveway Live
+    input: rtsp://REPLACE_WITH_REBROADCAST_HOST:8554/ch2
+    extra_arguments: -rtsp_transport tcp -fflags nobuffer -flags low_delay
+
+  - platform: ffmpeg
+    name: Street Live
+    input: rtsp://REPLACE_WITH_REBROADCAST_HOST:8554/ch3
+    extra_arguments: -rtsp_transport tcp -fflags nobuffer -flags low_delay
+
+  - platform: ffmpeg
+    name: Backyard Live
+    input: rtsp://REPLACE_WITH_REBROADCAST_HOST:8554/ch4
+    extra_arguments: -rtsp_transport tcp -fflags nobuffer -flags low_delay
+
+  - platform: ffmpeg
+    name: Front Side Live
+    input: rtsp://REPLACE_WITH_REBROADCAST_HOST:8554/ch5
+    extra_arguments: -rtsp_transport tcp -fflags nobuffer -flags low_delay
+
+  - platform: ffmpeg
+    name: Rear Side Live
+    input: rtsp://REPLACE_WITH_REBROADCAST_HOST:8554/ch6
+    extra_arguments: -rtsp_transport tcp -fflags nobuffer -flags low_delay
