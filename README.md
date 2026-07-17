@@ -61,7 +61,7 @@ docker compose up -d --build
 
 4. Open the default outputs from another device on your LAN:
 
-- HLS player page: `http://<host>:8888/ch1`
+- HLS player page: `http://<host>:8888/ch1/`
 - RTSP stream: `rtsp://<host>:8554/ch1`
 
 5. If you also want the plain HTTP dashboard, snapshots, and telemetry surface:
@@ -73,7 +73,7 @@ docker compose -f docker-compose.yml -f docker-compose.viewer.yml up -d
 Then use:
 
 - Browser dashboard: `http://<host>:8890/`
-- HLS player page: `http://<host>:8888/ch1`
+- HLS player page: `http://<host>:8888/ch1/`
 - RTSP stream: `rtsp://<host>:8554/ch1`
 - Telemetry JSON: `http://<host>:8890/telemetry/current.json`
 
@@ -253,3 +253,5 @@ This installs `pdvr-demux-rs.service` and writes environment config to:
 ```
 
 The service is not enabled or started by default because DVR host and credential values are operator-specific. After editing the environment file, start it manually or deploy with `ENABLE_SERVICE=1 START_SERVICE=1`.
+
+If you enable `FILE_HTTP_ENABLED=1` for the host-native service, keep `DASHBOARD_ENABLED=1` as well unless you intentionally want a raw file listing instead of the browser viewer.

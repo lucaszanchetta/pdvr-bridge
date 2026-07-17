@@ -155,10 +155,11 @@ SNAPSHOTS_ENABLED=0
 SNAPSHOT_INTERVAL_SECONDS=2
 SNAPSHOT_QUALITY=2
 
-# Optional: simple HTTP file server for snapshots
+# Optional: simple HTTP file server for snapshots and the browser dashboard
 FILE_HTTP_ENABLED=0
 FILE_HTTP_PORT=8890
 FILE_HTTP_BIND=0.0.0.0
+DASHBOARD_ENABLED=1
 # FILE_HTTP_ROOT defaults to RUN_DIR when unset.
 
 # DVR diagnostics JSON under RUN_DIR/telemetry
@@ -199,6 +200,13 @@ if ! as_root grep -q '^FILE_HTTP_ENABLED=' "$ENV_PATH"; then
 FILE_HTTP_ENABLED=0
 FILE_HTTP_PORT=8890
 FILE_HTTP_BIND=0.0.0.0
+EOF
+fi
+
+if ! as_root grep -q '^DASHBOARD_ENABLED=' "$ENV_PATH"; then
+  echo "Appending dashboard default to existing env file: $ENV_PATH"
+  as_root tee -a "$ENV_PATH" >/dev/null <<EOF
+DASHBOARD_ENABLED=1
 EOF
 fi
 
