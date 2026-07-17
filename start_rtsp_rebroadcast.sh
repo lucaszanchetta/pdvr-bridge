@@ -632,6 +632,8 @@ if [[ "$FILE_HTTP_ENABLED" == "1" ]]; then
   echo "Snapshot URL example: http://${HOST_IP}:${FILE_HTTP_PORT}/snapshots/ch1.jpg"
   if [[ "$DASHBOARD_ENABLED" == "1" ]]; then
     echo "Browser dashboard: http://${HOST_IP}:${FILE_HTTP_PORT}/"
+  else
+    echo "Dashboard disabled: enable DASHBOARD_ENABLED=1 for a viewer landing page on ${FILE_HTTP_PORT}"
   fi
 fi
 if [[ "$API_ENABLED" == "1" ]]; then
@@ -650,7 +652,8 @@ fi
 echo "RTSP examples:"
 echo "  rtsp://${HOST_IP}:${RTSP_PORT}/ch1"
 echo "  rtsp://${HOST_IP}:${RTSP_PORT}/ch${MAX_CHANNELS}"
-echo "HLS index (optional): http://${HOST_IP}:${HLS_PORT}/"
+echo "HLS page example: http://${HOST_IP}:${HLS_PORT}/ch1/"
+echo "HLS playlist example: http://${HOST_IP}:${HLS_PORT}/ch1/index.m3u8"
 echo
 
 args=(

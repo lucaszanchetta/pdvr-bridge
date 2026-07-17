@@ -6,3 +6,5 @@
 *.pcapng
 /bin/mediamtx
 /bin/mediamtx.exe
+docs/dvr-network-diagnostics.md
+docs/telemetry-health-integration.md
