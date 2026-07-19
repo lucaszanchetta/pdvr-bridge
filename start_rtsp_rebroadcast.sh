@@ -55,6 +55,17 @@ HEALTH_CHECK_INTERVAL_SECONDS="${HEALTH_CHECK_INTERVAL_SECONDS:-30}"
 PACKET_STALL_SECONDS="${PACKET_STALL_SECONDS:-15}"
 RESTART_ON_STALL="${RESTART_ON_STALL:-0}" # 0|1
 
+# A service-user-owned override is useful when the systemd EnvironmentFile is
+# root-owned. It is intentionally applied after the system environment so
+# operators can enable optional runtime features without changing /etc/default.
+OPERATOR_ENV_FILE="${OPERATOR_ENV_FILE:-$RUN_DIR/operator.env}"
+if [[ -r "$OPERATOR_ENV_FILE" ]]; then
+  set -a
+  # shellcheck disable=SC1090
+  source "$OPERATOR_ENV_FILE"
+  set +a
+fi
+
 FIFO_DIR="$RUN_DIR/fifos"
 REC_DIR="$RUN_DIR/recordings"
 MTX_CONF="$RUN_DIR/mediamtx.yml"
@@ -648,7 +659,7 @@ for ch in $(channel_numbers); do
     while true; do
       if [[ "$FFMPEG_MODE" == "copy" ]]; then
         ffmpeg -hide_banner -loglevel error \
-          -fflags +genpts+nobuffer -flags low_delay \
+          -fflags +nobuffer -flags low_delay \
           -use_wallclock_as_timestamps 1 \
           -f h264 -i "$FIFO_DIR/ch${ch}.h264" \
           -an -c:v copy -bsf:v dump_extra \
