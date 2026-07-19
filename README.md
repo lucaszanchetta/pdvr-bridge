@@ -136,6 +136,25 @@ PDVR_ENV_FILE=.env.example docker compose config
 - `RESTART_ON_STALL=1`: restarts the DVR ingest transport if packets stop flowing
 - `HLS_VARIANT=lowLatency`: MediaMTX HLS mode
 
+### Native Runtime Overrides
+
+The native systemd deployment can load a service-user-owned override file after
+`/etc/default/pdvr-demux-rs`. This is useful for optional features when the
+system environment file is root-owned. The default location is
+`$RUN_DIR/operator.env` (on the shipped systemd deployment:
+`/var/lib/pdvr-demux-rs/operator.env`).
+
+For example, to enable JPEG snapshots without editing `/etc/default`:
+
+```bash
+SNAPSHOTS_ENABLED=1
+SNAPSHOT_INTERVAL_SECONDS=2
+SNAPSHOT_QUALITY=2
+```
+
+Set `OPERATOR_ENV_FILE` to use a different path. Only place trusted,
+service-user-writable configuration in this file.
+
 ## Build And Test Locally
 
 ```bash
