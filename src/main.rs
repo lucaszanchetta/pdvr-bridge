@@ -3,7 +3,7 @@ mod telemetry;
 use std::collections::{BTreeMap, HashMap};
 use std::env;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufReader, Read, Write};
+use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::process::{Child, ChildStdout, Command, Stdio};
@@ -24,6 +24,8 @@ const HEADER_SIZE: usize = 56;
 const MIN_PACKET: usize = HEADER_SIZE;
 const MAX_PACKET: usize = 2 * 1024 * 1024;
 const DEFAULT_CHUNK: usize = 64 * 1024;
+const STATS_PUBLISH_INTERVAL: Duration = Duration::from_secs(1);
+const PIPE_RETRY_INTERVAL: Duration = Duration::from_millis(250);
 
 #[derive(Default)]
 /// Runtime counters printed at the end of a run.
@@ -79,10 +81,12 @@ struct Demuxer {
     max_channels: u8,
     verbose: bool,
     buf: Vec<u8>,
-    writers: HashMap<u8, File>,
+    writers: HashMap<u8, BufWriter<File>>,
     pipe_writers: HashMap<u8, File>,
+    pipe_retry_after: HashMap<u8, Instant>,
     channel_stats: BTreeMap<u8, telemetry::ChannelDemuxStats>,
     shared_stats: Option<telemetry::SharedDemuxStats>,
+    last_stats_publish_at: Option<Instant>,
     stats: Stats,
 }
 
@@ -106,8 +110,10 @@ impl Demuxer {
             buf: Vec::with_capacity(256 * 1024),
             writers: HashMap::new(),
             pipe_writers: HashMap::new(),
+            pipe_retry_after: HashMap::new(),
             channel_stats: BTreeMap::new(),
             shared_stats,
+            last_stats_publish_at: None,
             stats: Stats::default(),
         }
     }
@@ -127,7 +133,33 @@ impl Demuxer {
         }
     }
 
-    fn writer_for_channel(&mut self, channel_num: u8) -> io::Result<&mut File> {
+    fn publish_stats_if_due(&mut self) {
+        if self.shared_stats.is_none() {
+            return;
+        }
+
+        let now = Instant::now();
+        if self
+            .last_stats_publish_at
+            .map(|last| now.duration_since(last) < STATS_PUBLISH_INTERVAL)
+            .unwrap_or(false)
+        {
+            return;
+        }
+
+        self.publish_stats();
+        self.last_stats_publish_at = Some(now);
+    }
+
+    fn publish_stats_force(&mut self) {
+        if self.shared_stats.is_none() {
+            return;
+        }
+        self.publish_stats();
+        self.last_stats_publish_at = Some(Instant::now());
+    }
+
+    fn writer_for_channel(&mut self, channel_num: u8) -> io::Result<&mut BufWriter<File>> {
         if !self.writers.contains_key(&channel_num) {
             let path = self
                 .out_dir
@@ -136,7 +168,7 @@ impl Demuxer {
                 println!("[open] {}", path.display());
             }
             let file = OpenOptions::new().create(true).append(true).open(path)?;
-            self.writers.insert(channel_num, file);
+            self.writers.insert(channel_num, BufWriter::new(file));
         }
         Ok(self.writers.get_mut(&channel_num).expect("writer exists"))
     }
@@ -147,6 +179,14 @@ impl Demuxer {
     /// even when no live consumer is currently attached.
     fn maybe_open_pipe_writer(&mut self, channel_num: u8) -> io::Result<()> {
         if self.pipe_dir.is_none() || self.pipe_writers.contains_key(&channel_num) {
+            return Ok(());
+        }
+
+        if self
+            .pipe_retry_after
+            .get(&channel_num)
+            .is_some_and(|retry_at| Instant::now() < *retry_at)
+        {
             return Ok(());
         }
 
@@ -168,10 +208,13 @@ impl Demuxer {
                     println!("[pipe-open] {}", pipe_path.display());
                 }
                 self.pipe_writers.insert(channel_num, file);
+                self.pipe_retry_after.remove(&channel_num);
                 Ok(())
             }
             Err(e) => {
                 // ENXIO means no reader yet; defer until next packet.
+                self.pipe_retry_after
+                    .insert(channel_num, Instant::now() + PIPE_RETRY_INTERVAL);
                 if self.verbose && e.raw_os_error() != Some(6) {
                     eprintln!("[pipe-open-error] {}: {}", pipe_path.display(), e);
                 }
@@ -199,6 +242,8 @@ impl Demuxer {
                 }
                 // Drop on error and reopen lazily on next packet.
                 self.pipe_writers.remove(&channel_num);
+                self.pipe_retry_after
+                    .insert(channel_num, Instant::now() + PIPE_RETRY_INTERVAL);
             }
         }
     }
@@ -209,51 +254,59 @@ impl Demuxer {
         }
 
         self.stats.bytes_in += chunk.len() as u64;
-        self.buf.extend_from_slice(chunk);
-        self.publish_stats();
+        let mut buf = std::mem::take(&mut self.buf);
+        buf.extend_from_slice(chunk);
+        let result = self.parse_buffer(&mut buf);
+        self.buf = buf;
+        self.publish_stats_if_due();
+        result
+    }
+
+    fn parse_buffer(&mut self, buf: &mut Vec<u8>) -> io::Result<()> {
+        let mut cursor = 0;
 
         loop {
-            if self.buf.len() < 8 {
-                return Ok(());
+            if buf.len().saturating_sub(cursor) < 8 {
+                break;
             }
 
-            if &self.buf[0..4] != MAGIC {
-                if let Some(idx) = find_magic(&self.buf) {
-                    // Discard leading noise and retry parsing from the next candidate header.
-                    if idx > 0 {
-                        self.buf.drain(0..idx);
-                    }
-                    if self.buf.len() < 8 {
-                        return Ok(());
+            if &buf[cursor..cursor + 4] != MAGIC {
+                if let Some(idx) = find_magic(&buf[cursor..]) {
+                    // Advance to the next candidate header without shifting the buffer.
+                    cursor += idx;
+                    if buf.len() - cursor < 8 {
+                        break;
                     }
                 } else {
                     // Keep only the last 3 bytes so a future chunk can still complete "H26C".
-                    if self.buf.len() > 3 {
-                        let keep = self.buf.split_off(self.buf.len() - 3);
-                        self.buf = keep;
-                    }
-                    return Ok(());
+                    cursor = buf.len().saturating_sub(3);
+                    break;
                 }
             }
 
             let pkt_len =
-                u32::from_le_bytes(self.buf[4..8].try_into().expect("len bytes")) as usize;
+                u32::from_le_bytes(buf[cursor + 4..cursor + 8].try_into().expect("len bytes"))
+                    as usize;
             if !(MIN_PACKET..=MAX_PACKET).contains(&pkt_len) {
-                // Bad sync: shift one byte and continue scanning.
-                self.buf.drain(0..1);
+                // Bad sync: advance one byte and continue scanning.
+                cursor += 1;
                 continue;
             }
 
-            if self.buf.len() < pkt_len {
-                return Ok(());
+            if buf.len() - cursor < pkt_len {
+                break;
             }
 
-            // Copy out the complete packet before draining so `handle_packet()` can work with
-            // a stable slice while the rolling buffer continues to own future bytes.
-            let pkt = self.buf[0..pkt_len].to_vec();
-            self.buf.drain(0..pkt_len);
-            self.handle_packet(&pkt)?;
+            let end = cursor + pkt_len;
+            self.handle_packet(&buf[cursor..end])?;
+            cursor = end;
         }
+
+        if cursor > 0 {
+            buf.copy_within(cursor.., 0);
+            buf.truncate(buf.len() - cursor);
+        }
+        Ok(())
     }
 
     /// Extract the packet payload and map the stream's zero-based channel index into the
@@ -293,7 +346,6 @@ impl Demuxer {
         channel_stats.packets_written += 1;
         channel_stats.bytes_video += payload.len() as u64;
         channel_stats.last_packet_at = Some(telemetry::now_unix_secs());
-        self.publish_stats();
         Ok(())
     }
 
@@ -304,6 +356,7 @@ impl Demuxer {
         for writer in self.pipe_writers.values_mut() {
             writer.flush()?;
         }
+        self.publish_stats_force();
         Ok(())
     }
 }
@@ -737,7 +790,7 @@ fn main() {
         cfg.prefix.clone(),
         cfg.max_channels,
         cfg.verbose,
-        Some(Arc::clone(&shared_stats)),
+        telemetry_worker.as_ref().map(|_| Arc::clone(&shared_stats)),
     );
 
     let run_result = if cfg.input_file.is_some() {
@@ -1220,6 +1273,63 @@ mod tests {
     }
 
     #[test]
+    fn demux_resyncs_through_many_invalid_headers() {
+        let td = TestDir::new("many_resync");
+        let mut demux = Demuxer::new(
+            td.path.clone(),
+            None,
+            false,
+            "ch".to_string(),
+            8,
+            false,
+            None,
+        );
+
+        let mut stream = Vec::with_capacity(10_000 * 8 + 64);
+        for _ in 0..10_000 {
+            stream.extend_from_slice(b"H26C");
+            stream.extend_from_slice(&1_u32.to_le_bytes());
+        }
+        let payload = [0, 0, 0, 1, 0x65, 0xAB, 0xCD];
+        stream.extend_from_slice(&make_packet(0, &payload));
+
+        demux.feed(&stream).expect("feed");
+        demux.flush_all().expect("flush");
+
+        assert_eq!(read_all(&td.path.join("ch1.h264")), payload);
+        assert_eq!(demux.stats.packets_total, 1);
+        assert_eq!(demux.stats.packets_written, 1);
+    }
+
+    #[test]
+    fn demux_throttles_shared_stats_until_forced_flush() {
+        let td = TestDir::new("stats_throttle");
+        let shared = Arc::new(Mutex::new(telemetry::DemuxStatsSnapshot::default()));
+        let mut demux = Demuxer::new(
+            td.path.clone(),
+            None,
+            true,
+            "ch".to_string(),
+            8,
+            false,
+            Some(Arc::clone(&shared)),
+        );
+
+        let payload = [0, 0, 0, 1, 0x65, 0x10, 0x11];
+        demux.feed(&make_packet(0, &payload)).expect("first feed");
+        demux.last_stats_publish_at = Some(Instant::now());
+        demux.feed(&make_packet(0, &payload)).expect("second feed");
+
+        let snapshot = shared.lock().expect("shared stats").clone();
+        assert_eq!(snapshot.packets_total, 1);
+        assert_eq!(demux.stats.packets_total, 2);
+
+        demux.flush_all().expect("flush");
+        let snapshot = shared.lock().expect("shared stats").clone();
+        assert_eq!(snapshot.packets_total, 2);
+    }
+
+    #[test]
     fn run_file_mode_end_to_end() {
         let td_in = TestDir::new("file_in");
         let td_out = TestDir::new("file_out");
@@ -1296,5 +1406,28 @@ mod tests {
 
         assert_eq!(read_all(&td_out.path.join("ch1.h264")), payload);
         assert_eq!(read_all(&pipe_file), payload);
+    }
+
+    #[test]
+    fn demux_backs_off_when_pipe_reader_is_unavailable() {
+        let td_out = TestDir::new("pipe_retry_out");
+        let td_pipe = TestDir::new("pipe_retry_dir");
+        let mut demux = Demuxer::new(
+            td_out.path.clone(),
+            Some(td_pipe.path.clone()),
+            true,
+            "ch".to_string(),
+            8,
+            false,
+            None,
+        );
+        let payload = [0, 0, 0, 1, 0x65, 0x10, 0x11];
+
+        demux
+            .feed(&make_packet(0, &payload))
+            .expect("feed without pipe reader");
+
+        assert!(demux.pipe_retry_after.contains_key(&1));
+        assert!(!demux.pipe_writers.contains_key(&1));
     }
 }
