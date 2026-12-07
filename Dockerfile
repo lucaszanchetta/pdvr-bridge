@@ -13,7 +13,7 @@ ARG MEDIAMTX_VERSION=v1.19.2
 ARG TARGETARCH
 
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends bash ca-certificates coreutils curl ffmpeg python3 tini && \
+    apt-get install -y --no-install-recommends bash ca-certificates coreutils curl ffmpeg python3 procps tini && \
     rm -rf /var/lib/apt/lists/*
 
 RUN case "${TARGETARCH}" in \
@@ -36,14 +36,18 @@ COPY --from=builder /build/target/release/pdvr-demux-rs /usr/local/bin/pdvr-demu
 COPY start_rtsp_rebroadcast.sh /opt/pdvr/start_rtsp_rebroadcast.sh
 COPY docker/entrypoint.sh /usr/local/bin/pdvr-entrypoint
 COPY docker/healthcheck.sh /usr/local/bin/pdvr-healthcheck
+COPY docker/health_status.py /usr/local/bin/pdvr-health-status
+COPY docker/safe_static_server.py /opt/pdvr/docker/safe_static_server.py
+COPY assets/dashboard /opt/pdvr/assets/dashboard
 
-RUN chmod +x /opt/pdvr/start_rtsp_rebroadcast.sh /usr/local/bin/pdvr-entrypoint /usr/local/bin/pdvr-healthcheck
+RUN chmod +x /opt/pdvr/start_rtsp_rebroadcast.sh /usr/local/bin/pdvr-entrypoint /usr/local/bin/pdvr-healthcheck /usr/local/bin/pdvr-health-status /opt/pdvr/docker/safe_static_server.py
 
 ENV BIN=/usr/local/bin/pdvr-demux-rs \
     RUN_DIR=/var/lib/pdvr \
     FILE_HTTP_ENABLED=0 \
     FILE_HTTP_PORT=8890 \
-    FILE_HTTP_ROOT=/var/lib/pdvr \
+    HEALTH_STARTUP_GRACE_SECONDS=30 \
+    HEALTH_MAX_AGE_SECONDS=90 \
     DASHBOARD_ENABLED=0 \
     SUPERVISE_CHILDREN=1 \
     TELEMETRY_ENABLED=1 \

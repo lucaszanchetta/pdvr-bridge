@@ -1,7 +1,9 @@
 services:
   pdvr:
+    ports:
+      - "${FILE_HTTP_PUBLIC_PORT:-${FILE_HTTP_PORT:-8890}}:${FILE_HTTP_PORT:-8890}"
     environment:
+      FILE_HTTP_PORT: "${FILE_HTTP_PORT:-8890}"
       FILE_HTTP_ENABLED: "1"
       DASHBOARD_ENABLED: "1"
-    ports:
-      - "${FILE_HTTP_PORT:-8890}:8890"
+      FILE_HTTP_PUBLIC_PORT: "${FILE_HTTP_PUBLIC_PORT:-${FILE_HTTP_PORT:-8890}}"

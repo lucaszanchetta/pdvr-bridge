@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>PDVR Viewer</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <main>
+    <section class="hero">
+      <div>
+        <h1>PDVR Browser Dashboard</h1>
+        <p>Live browser viewing for older Digimerge, FLIR, and similar DVRs that expose the same <code>monitor.cgi</code> stream format.</p>
+      </div>
+      <div class="meta">
+        <span class="pill" id="channels"></span>
+        <span class="pill" id="rtsp-port"></span>
+        <span class="pill" id="hls-port"></span>
+        <span class="pill">Telemetry: /telemetry/current.json</span>
+      </div>
+      <div class="links">
+        <a href="/telemetry/current.json" target="_blank" rel="noreferrer">Telemetry JSON</a>
+        <a href="/playlist.m3u" target="_blank" rel="noreferrer">RTSP Playlist</a>
+      </div>
+      <p class="hint">Each tile prefers direct HLS playback on browsers with native support and falls back to the MediaMTX HLS page elsewhere. For NVR apps, Home Assistant, VLC, or ffplay, use the RTSP links shown inside each card.</p>
+    </section>
+    <section class="grid" id="grid"></section>
+  </main>
+  <script src="/dashboard-config.js"></script>
+  <script src="/dashboard.js"></script>
+</body>
+</html>

@@ -21,9 +21,18 @@ CLEAN_FIRST="${CLEAN_FIRST:-0}"
 ADVERTISE_HOST_DEFAULT="${ADVERTISE_HOST_DEFAULT:-}"
 ENABLE_SERVICE="${ENABLE_SERVICE:-0}"
 START_SERVICE="${START_SERVICE:-0}"
+MEDIAMTX_VERSION="${MEDIAMTX_VERSION:-v1.19.2}"
+MEDIAMTX_SHA256="${MEDIAMTX_SHA256:-}"
+INSTALL_MEDIAMTX="${INSTALL_MEDIAMTX:-1}"
+MEDIAMTX_INSTALLED=0
 
 BIN_SRC="$REPO_DIR/target/release/pdvr-demux-rs"
 LAUNCHER_SRC="$REPO_DIR/start_rtsp_rebroadcast.sh"
+DASHBOARD_ASSET_SRC="$REPO_DIR/assets/dashboard/index.html"
+STYLE_ASSET_SRC="$REPO_DIR/assets/dashboard/style.css"
+SCRIPT_ASSET_SRC="$REPO_DIR/assets/dashboard/dashboard.js"
+SAFE_STATIC_SERVER_SRC="$REPO_DIR/docker/safe_static_server.py"
+MEDIAMTX_INSTALL_PATH="$INSTALL_DIR/bin/mediamtx"
 
 as_root() {
   if [[ "$(id -u)" -eq 0 ]]; then
@@ -78,9 +87,19 @@ if [[ "$INSTALL_DEPS" == "1" ]]; then
   as_root apt-get update -y >/dev/null
   as_root apt-get install -y curl ffmpeg tar ca-certificates >/dev/null
 fi
+need_cmd curl
+need_cmd tar
 
 if [[ ! -f "$LAUNCHER_SRC" ]]; then
   echo "Missing launcher script: $LAUNCHER_SRC" >&2
+  exit 1
+fi
+if [[ ! -f "$DASHBOARD_ASSET_SRC" ]]; then
+  echo "Missing dashboard asset: $DASHBOARD_ASSET_SRC" >&2
+  exit 1
+fi
+if [[ ! -f "$STYLE_ASSET_SRC" || ! -f "$SCRIPT_ASSET_SRC" || ! -f "$SAFE_STATIC_SERVER_SRC" ]]; then
+  echo "Missing packaged dashboard/static-server asset" >&2
   exit 1
 fi
 
@@ -99,8 +118,47 @@ fi
 echo "Installing files into $INSTALL_DIR ..."
 as_root install -d -m 0755 "$INSTALL_DIR"
 as_root install -d -m 0755 "$INSTALL_DIR/bin"
+as_root install -d -m 0755 "$INSTALL_DIR/assets/dashboard"
+as_root install -d -m 0755 "$INSTALL_DIR/docker"
 as_root install -m 0755 "$BIN_SRC" "$INSTALL_DIR/pdvr-demux-rs"
 as_root install -m 0755 "$LAUNCHER_SRC" "$INSTALL_DIR/start_rtsp_rebroadcast.sh"
+as_root install -m 0644 "$DASHBOARD_ASSET_SRC" "$INSTALL_DIR/assets/dashboard/index.html"
+as_root install -m 0644 "$STYLE_ASSET_SRC" "$INSTALL_DIR/assets/dashboard/style.css"
+as_root install -m 0644 "$SCRIPT_ASSET_SRC" "$INSTALL_DIR/assets/dashboard/dashboard.js"
+as_root install -m 0755 "$SAFE_STATIC_SERVER_SRC" "$INSTALL_DIR/docker/safe_static_server.py"
+
+install_mediamtx() (
+  need_cmd sha256sum
+  need_cmd mktemp
+  local arch media_file url tmpdir checksum
+  case "$(uname -m)" in
+    x86_64) arch="amd64" ;;
+    aarch64|arm64) arch="arm64" ;;
+    *) echo "Unsupported architecture for MediaMTX: $(uname -m)" >&2; return 1 ;;
+  esac
+  media_file="mediamtx_${MEDIAMTX_VERSION}_linux_${arch}.tar.gz"
+  url="https://github.com/bluenviron/mediamtx/releases/download/${MEDIAMTX_VERSION}/${media_file}"
+  tmpdir="$(mktemp -d)"
+  trap 'rm -rf "$tmpdir"' EXIT
+  echo "Downloading and verifying MediaMTX ${MEDIAMTX_VERSION} (${arch})..."
+  curl -fsSL "$url" -o "$tmpdir/$media_file"
+  if [[ -n "$MEDIAMTX_SHA256" ]]; then
+    printf '%s  %s\n' "$MEDIAMTX_SHA256" "$tmpdir/$media_file" | sha256sum -c -
+  else
+    curl -fsSL "https://github.com/bluenviron/mediamtx/releases/download/${MEDIAMTX_VERSION}/checksums.sha256" -o "$tmpdir/checksums.sha256"
+    checksum="$(awk -v file="$media_file" '$2 == file || $2 == "*" file { print $1; exit }' "$tmpdir/checksums.sha256")"
+    [[ -n "$checksum" ]] || { echo "No checksum found for $media_file" >&2; exit 1; }
+    printf '%s  %s\n' "$checksum" "$tmpdir/$media_file" | sha256sum -c -
+  fi
+  tar -xzf "$tmpdir/$media_file" -C "$tmpdir"
+  [[ -f "$tmpdir/mediamtx" ]] || { echo "MediaMTX archive did not contain mediamtx" >&2; exit 1; }
+  as_root install -m 0755 "$tmpdir/mediamtx" "$MEDIAMTX_INSTALL_PATH"
+)
+
+if [[ "$INSTALL_MEDIAMTX" == "1" ]]; then
+  install_mediamtx
+  MEDIAMTX_INSTALLED=1
+fi
 
 # Ensure runtime user/group exist if explicitly provided and non-default may need pre-creation.
 if ! getent passwd "$SERVICE_USER" >/dev/null 2>&1; then
@@ -141,6 +199,8 @@ DURATION=0
 VERBOSE=0
 AUTO_BUILD=0
 NO_RECORDINGS=1
+MEDIAMTX_DOWNLOAD=0
+MEDIAMTX_VERSION=${MEDIAMTX_VERSION}
 
 # RTSP/HLS endpoints exposed by rebroadcast host
 RTSP_PORT=8554
@@ -159,8 +219,9 @@ SNAPSHOT_QUALITY=2
 FILE_HTTP_ENABLED=0
 FILE_HTTP_PORT=8890
 FILE_HTTP_BIND=0.0.0.0
+FILE_HTTP_ROOT=${RUNTIME_DIR}/public
 DASHBOARD_ENABLED=1
-# FILE_HTTP_ROOT defaults to RUN_DIR when unset.
+# The HTTP root contains only dashboard, playlist, snapshots, and selected telemetry.
 
 # DVR diagnostics JSON under RUN_DIR/telemetry
 TELEMETRY_ENABLED=1
@@ -200,6 +261,7 @@ if ! as_root grep -q '^FILE_HTTP_ENABLED=' "$ENV_PATH"; then
 FILE_HTTP_ENABLED=0
 FILE_HTTP_PORT=8890
 FILE_HTTP_BIND=0.0.0.0
+FILE_HTTP_ROOT=${RUNTIME_DIR}/public
 EOF
 fi
 
@@ -207,6 +269,23 @@ if ! as_root grep -q '^DASHBOARD_ENABLED=' "$ENV_PATH"; then
   echo "Appending dashboard default to existing env file: $ENV_PATH"
   as_root tee -a "$ENV_PATH" >/dev/null <<EOF
 DASHBOARD_ENABLED=1
+EOF
+fi
+
+if (( MEDIAMTX_INSTALLED )); then
+  echo "Pinning packaged MediaMTX binary in environment file: $ENV_PATH"
+  as_root tee -a "$ENV_PATH" >/dev/null <<EOF
+# Installer-managed MediaMTX: downloaded once with checksum verification.
+MEDIAMTX_BIN=${MEDIAMTX_INSTALL_PATH}
+MEDIAMTX_DOWNLOAD=0
+MEDIAMTX_VERSION=${MEDIAMTX_VERSION}
+EOF
+fi
+
+if ! as_root grep -q '^FILE_HTTP_ROOT=' "$ENV_PATH"; then
+  echo "Appending public HTTP root to existing env file: $ENV_PATH"
+  as_root tee -a "$ENV_PATH" >/dev/null <<EOF
+FILE_HTTP_ROOT=${RUNTIME_DIR}/public
 EOF
 fi
 
