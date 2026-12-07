@@ -13,9 +13,9 @@ It ingests the DVR's PDVR / `H26C` byte stream, splits it into per-channel H.264
 
 The project is aimed at Digimerge, FLIR, and similar DVRs that expose the same `monitor.cgi`, `status.cgi`, and `info.cgi` behavior.
 
-See [docs/dvr-network-diagnostics.md](docs/dvr-network-diagnostics.md) for the protocol notes from the July 17, 2026 capture.
+See [docs/protocol.md](docs/protocol.md) for the source-grounded DVR protocol and transport contract.
 
-See [docs/telemetry-health-integration.md](docs/telemetry-health-integration.md) for the diagnostics and health-report behavior.
+See [docs/runtime-health.md](docs/runtime-health.md) for runtime counters, public-root boundaries, ports, and health behavior.
 
 Suggested short repo description:
 Source-available noncommercial PDVR / monitor.cgi demuxer for Digimerge and FLIR DVRs with RTSP, HLS, and optional WebRTC rebroadcast.
@@ -56,7 +56,7 @@ cp .env.example .env
 3. Start the base stack:
 
 ```bash
-docker compose up -d --build
+./docker/compose.sh up -d --build
 ```
 
 4. Open the default outputs from another device on your LAN:
@@ -67,7 +67,7 @@ docker compose up -d --build
 5. If you also want the plain HTTP dashboard, snapshots, and telemetry surface:
 
 ```bash
-docker compose -f docker-compose.yml -f docker-compose.viewer.yml up -d
+./docker/compose.sh -f docker-compose.yml -f docker-compose.viewer.yml up -d
 ```
 
 Then use:
@@ -86,7 +86,7 @@ ADVERTISE_HOST=<your-lan-ip-or-dns-name>
 and start with:
 
 ```bash
-docker compose -f docker-compose.yml -f docker-compose.webrtc.yml up -d
+./docker/compose.sh -f docker-compose.yml -f docker-compose.webrtc.yml up -d
 ```
 
 Then open:
@@ -117,10 +117,15 @@ Optional override files:
 - `docker-compose.api.yml`: enables and publishes the MediaMTX API on `9997`
 - `docker-compose.webrtc.yml`: enables and publishes WebRTC on `8889/tcp` and `8189/udp`
 
-If you want to test the example file directly without copying it first:
+Use `docker/compose.sh` whenever you select a non-default environment file. It
+passes the same file to Compose for interpolation and to the container's
+`env_file`, so listener and published-port overrides cannot drift. The default
+selector remains `.env`:
 
 ```bash
-PDVR_ENV_FILE=.env.example docker compose config
+PDVR_ENV_FILE=.env.example ./docker/compose.sh config
+# Equivalent explicit selector:
+./docker/compose.sh --env-file .env.example config
 ```
 
 ## Important Environment Knobs
@@ -132,9 +137,14 @@ PDVR_ENV_FILE=.env.example docker compose config
 - `NO_RECORDINGS=1`: disables writing raw `.h264` recordings to disk
 - `SNAPSHOTS_ENABLED=1`: writes `snapshots/ch*.jpg`
 - `TELEMETRY_ENABLED=1`: writes telemetry under `telemetry/`
+- `HEALTH_ENABLED=0`: emits a fresh `disabled` health state; the probe still validates telemetry JSON
+- `HEALTH_STARTUP_GRACE_SECONDS=30`, `HEALTH_MAX_AGE_SECONDS=90`: container readiness policy
 - `API_ENABLED=1`: enables the MediaMTX API listener
 - `RESTART_ON_STALL=1`: restarts the DVR ingest transport if packets stop flowing
 - `HLS_VARIANT=lowLatency`: MediaMTX HLS mode
+- `RTSP_PUBLIC_PORT`, `HLS_PUBLIC_PORT`, `FILE_HTTP_PUBLIC_PORT`, `API_PUBLIC_PORT`, and `WEBRTC_PUBLIC_PORT` set optional host ports independently of their container listeners.
+- `WEBRTC_UDP_PUBLIC_PORT` sets both the published UDP port and the MediaMTX UDP listener in the Compose WebRTC profile so ICE candidates advertise a reachable port. It defaults to `WEBRTC_UDP_PORT`.
+- `FILE_HTTP_ROOT`: must resolve to the dedicated `PUBLIC_DIR` and never the private runtime directory
 
 ### Native Runtime Overrides
 
@@ -163,6 +173,10 @@ bash -n start_demux_rs.sh
 bash -n start_rtsp_rebroadcast.sh
 bash -n docker/entrypoint.sh
 bash -n docker/healthcheck.sh
+bash -n docker/tests/container_smoke.sh
+python3 -m unittest discover -s docker/tests -v
+shellcheck start_demux_rs.sh start_rtsp_rebroadcast.sh get_dvr_diagnostics.sh deploy_systemd_service.sh deploy_remote_full.sh docker/compose.sh docker/entrypoint.sh docker/healthcheck.sh docker/tests/compose_ports.sh docker/tests/container_smoke.sh
+env PDVR_SMOKE_IMAGE=pdvr-demux-rs:ci bash docker/tests/container_smoke.sh
 ```
 
 Docker image build:

@@ -10,3 +10,4 @@ keywords = ["dvr", "rtsp", "h264", "surveillance", "flir"]
 categories = ["command-line-utilities", "multimedia::video"]
 
 [dependencies]
+libc = "0.2"

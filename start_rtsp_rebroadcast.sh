@@ -7,7 +7,11 @@ if [[ ! -x "$BIN" ]]; then
   BIN="$SCRIPT_DIR/target/release/pdvr-demux-rs"
 fi
 BIN_DIR="$SCRIPT_DIR/bin"
-MEDIAMTX_BIN="$BIN_DIR/mediamtx"
+MEDIAMTX_BIN="${MEDIAMTX_BIN:-}"
+MEDIAMTX_VERSION="${MEDIAMTX_VERSION:-v1.19.2}"
+MEDIAMTX_DOWNLOAD="${MEDIAMTX_DOWNLOAD:-0}" # opt in to a pinned native download
+MEDIAMTX_SHA256="${MEDIAMTX_SHA256:-}"
+SAFE_STATIC_SERVER="${SAFE_STATIC_SERVER:-$SCRIPT_DIR/docker/safe_static_server.py}"
 
 DVR_HOST="${DVR_HOST:-}"
 DVR_USER="${DVR_USER:-}"
@@ -24,12 +28,17 @@ RTSP_FPS="${RTSP_FPS:-15}"           # used when FFMPEG_MODE=transcode
 IDR_INTERVAL_SECONDS="${IDR_INTERVAL_SECONDS:-2}" # used when FFMPEG_MODE=transcode
 
 RTSP_PORT="${RTSP_PORT:-8554}"
+RTSP_PUBLIC_PORT="${RTSP_PUBLIC_PORT:-$RTSP_PORT}"
 API_ENABLED="${API_ENABLED:-0}" # 0|1
 API_PORT="${API_PORT:-9997}"
+API_PUBLIC_PORT="${API_PUBLIC_PORT:-$API_PORT}"
 HLS_PORT="${HLS_PORT:-8888}"
+HLS_PUBLIC_PORT="${HLS_PUBLIC_PORT:-$HLS_PORT}"
 WEBRTC_ENABLED="${WEBRTC_ENABLED:-0}" # 0|1
 WEBRTC_PORT="${WEBRTC_PORT:-8889}"
+WEBRTC_PUBLIC_PORT="${WEBRTC_PUBLIC_PORT:-$WEBRTC_PORT}"
 WEBRTC_UDP_PORT="${WEBRTC_UDP_PORT:-8189}"
+WEBRTC_UDP_PUBLIC_PORT="${WEBRTC_UDP_PUBLIC_PORT:-$WEBRTC_UDP_PORT}"
 HLS_ALWAYS_REMUX="${HLS_ALWAYS_REMUX:-1}" # 0|1
 HLS_VARIANT="${HLS_VARIANT:-lowLatency}" # lowLatency|fmp4|mpegts
 RUN_DIR="${RUN_DIR:-/tmp/pdvr_rtsp}"
@@ -38,15 +47,17 @@ ADVERTISE_HOST="${ADVERTISE_HOST:-}"
 SNAPSHOTS_ENABLED="${SNAPSHOTS_ENABLED:-0}" # 0|1
 SNAPSHOT_INTERVAL_SECONDS="${SNAPSHOT_INTERVAL_SECONDS:-2}"
 SNAPSHOT_QUALITY="${SNAPSHOT_QUALITY:-2}"   # JPEG quality scale: 2(best)-31(worst)
-SNAPSHOT_DIR="${SNAPSHOT_DIR:-$RUN_DIR/snapshots}"
+PUBLIC_DIR="${PUBLIC_DIR:-$RUN_DIR/public}"
+SNAPSHOT_DIR="${SNAPSHOT_DIR:-$PUBLIC_DIR/snapshots}"
 FILE_HTTP_ENABLED="${FILE_HTTP_ENABLED:-0}" # 0|1
 FILE_HTTP_PORT="${FILE_HTTP_PORT:-8890}"
+FILE_HTTP_PUBLIC_PORT="${FILE_HTTP_PUBLIC_PORT:-$FILE_HTTP_PORT}"
 FILE_HTTP_BIND="${FILE_HTTP_BIND:-0.0.0.0}"
-FILE_HTTP_ROOT="${FILE_HTTP_ROOT:-$RUN_DIR}"
+FILE_HTTP_ROOT="${FILE_HTTP_ROOT:-$PUBLIC_DIR}"
 DASHBOARD_ENABLED="${DASHBOARD_ENABLED:-0}" # 0|1
 SUPERVISE_CHILDREN="${SUPERVISE_CHILDREN:-0}" # 0|1
 TELEMETRY_ENABLED="${TELEMETRY_ENABLED:-1}" # 0|1
-TELEMETRY_DIR="${TELEMETRY_DIR:-$RUN_DIR/telemetry}"
+TELEMETRY_DIR="${TELEMETRY_DIR:-$PUBLIC_DIR/telemetry}"
 TELEMETRY_STATUS_SECONDS="${TELEMETRY_STATUS_SECONDS:-3}"
 TELEMETRY_INTERVAL_SECONDS="${TELEMETRY_INTERVAL_SECONDS:-5}"
 TELEMETRY_INFO_INTERVAL_SECONDS="${TELEMETRY_INFO_INTERVAL_SECONDS:-600}"
@@ -72,7 +83,36 @@ MTX_CONF="$RUN_DIR/mediamtx.yml"
 
 URL="http://${DVR_HOST}/monitor.cgi?Channel=${CHANNEL_MASK}&Audio=${AUDIO_MASK}&Live=1"
 
-mkdir -p "$BIN_DIR" "$FIFO_DIR" "$REC_DIR" "$LOG_DIR"
+mkdir -p "$BIN_DIR" "$FIFO_DIR" "$REC_DIR" "$LOG_DIR" "$PUBLIC_DIR"
+HEALTH_STARTUP_MARKER="${HEALTH_STARTUP_MARKER:-$RUN_DIR/.health-started}"
+mkdir -p "$(dirname "$HEALTH_STARTUP_MARKER")"
+printf '%s\n' "$(date +%s)" > "$HEALTH_STARTUP_MARKER"
+
+validate_public_root() {
+  local run_real public_real root_real
+  [[ ! -L "$PUBLIC_DIR" && ! -L "$FILE_HTTP_ROOT" ]] || {
+    echo "PUBLIC_DIR and FILE_HTTP_ROOT cannot be symlinks" >&2
+    exit 1
+  }
+  run_real="$(realpath -m "$RUN_DIR")"
+  public_real="$(realpath -m "$PUBLIC_DIR")"
+  root_real="$(realpath -m "$FILE_HTTP_ROOT")"
+  if [[ "$public_real" != "$run_real/public" ]]; then
+    echo "PUBLIC_DIR must be the dedicated runtime public directory: $run_real/public" >&2
+    exit 1
+  fi
+  if [[ "$root_real" != "$public_real" ]]; then
+    echo "FILE_HTTP_ROOT must be the dedicated public directory: $public_real" >&2
+    exit 1
+  fi
+  local current="$root_real"
+  while [[ "$current" == "$run_real"/* ]]; do
+    [[ ! -L "$current" ]] || { echo "FILE_HTTP_ROOT cannot traverse symlinks" >&2; exit 1; }
+    current="$(dirname "$current")"
+  done
+}
+
+validate_public_root
 
 require_env() {
   local name="$1"
@@ -91,292 +131,22 @@ channel_numbers() {
 }
 
 write_dashboard_assets() {
-  local host_js
+  [[ -f "$SCRIPT_DIR/assets/dashboard/index.html" ]] || {
+    echo "Missing dashboard asset: $SCRIPT_DIR/assets/dashboard/index.html" >&2
+    exit 1
+  }
   mkdir -p "$FILE_HTTP_ROOT"
-
-  cat > "$FILE_HTTP_ROOT/index.html" <<EOF
-<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>PDVR Viewer</title>
-  <style>
-    :root {
-      color-scheme: dark;
-      --bg: #0c1117;
-      --panel: #121a23;
-      --panel-border: #223244;
-      --text: #edf3f8;
-      --muted: #97a8b8;
-      --accent: #4ad7a6;
-      --accent-soft: rgba(74, 215, 166, 0.14);
-    }
-    * { box-sizing: border-box; }
-    body {
-      margin: 0;
-      font-family: "Segoe UI", Tahoma, Geneva, Verdana, sans-serif;
-      background:
-        radial-gradient(circle at top, rgba(74, 215, 166, 0.14), transparent 32rem),
-        linear-gradient(180deg, #0c1117 0%, #06090d 100%);
-      color: var(--text);
-    }
-    main {
-      max-width: 1500px;
-      margin: 0 auto;
-      padding: 1.5rem;
-    }
-    .hero {
-      display: grid;
-      gap: 1rem;
-      padding: 1.5rem;
-      border: 1px solid var(--panel-border);
-      background: rgba(18, 26, 35, 0.88);
-      border-radius: 1rem;
-      box-shadow: 0 24px 80px rgba(0, 0, 0, 0.28);
-    }
-    h1 {
-      margin: 0;
-      font-size: clamp(1.8rem, 4vw, 2.8rem);
-      letter-spacing: 0.04em;
-    }
-    p, li, a {
-      color: var(--muted);
-    }
-    a {
-      text-decoration: none;
-    }
-    a:hover {
-      color: var(--text);
-    }
-    .meta {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 0.75rem;
-    }
-    .pill {
-      border: 1px solid var(--panel-border);
-      background: var(--accent-soft);
-      color: var(--text);
-      border-radius: 999px;
-      padding: 0.35rem 0.8rem;
-      font-size: 0.95rem;
-    }
-    .links {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 0.75rem;
-    }
-    .links a {
-      display: inline-flex;
-      align-items: center;
-      padding: 0.75rem 1rem;
-      border-radius: 0.85rem;
-      border: 1px solid var(--panel-border);
-      background: rgba(255, 255, 255, 0.04);
-    }
-    .grid {
-      display: grid;
-      gap: 1rem;
-      margin-top: 1.5rem;
-      grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
-    }
-    .card {
-      display: grid;
-      gap: 0.85rem;
-      border: 1px solid var(--panel-border);
-      background: rgba(18, 26, 35, 0.92);
-      border-radius: 1rem;
-      padding: 1rem;
-    }
-    .card-header {
-      display: flex;
-      justify-content: space-between;
-      align-items: baseline;
-      gap: 1rem;
-    }
-    .card h2 {
-      margin: 0;
-      font-size: 1.1rem;
-      color: var(--text);
-    }
-    .player {
-      position: relative;
-      width: 100%;
-      aspect-ratio: 16 / 9;
-      border-radius: 0.8rem;
-      overflow: hidden;
-      background: #000;
-    }
-    .player video,
-    iframe {
-      width: 100%;
-      height: 100%;
-      border: 0;
-      background: #000;
-    }
-    .player-status {
-      position: absolute;
-      inset: auto 0 0 0;
-      padding: 0.65rem 0.8rem;
-      background: linear-gradient(180deg, transparent 0%, rgba(0, 0, 0, 0.78) 100%);
-      color: #f6fbff;
-      font-size: 0.85rem;
-      pointer-events: none;
-    }
-    .player-status[data-state="hidden"] {
-      display: none;
-    }
-    .card-links {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 0.7rem;
-      font-size: 0.92rem;
-    }
-    code {
-      font-family: "SFMono-Regular", ui-monospace, monospace;
-      color: var(--text);
-    }
-    .hint {
-      margin-top: 1rem;
-      font-size: 0.95rem;
-    }
-  </style>
-</head>
-<body>
-  <main>
-    <section class="hero">
-      <div>
-        <h1>PDVR Browser Dashboard</h1>
-        <p>Live browser viewing for older Digimerge, FLIR, and similar DVRs that expose the same <code>monitor.cgi</code> stream format.</p>
-      </div>
-      <div class="meta">
-        <span class="pill">Channels: ${MAX_CHANNELS}</span>
-        <span class="pill">RTSP port: ${RTSP_PORT}</span>
-        <span class="pill">HLS port: ${HLS_PORT}</span>
-        <span class="pill">Telemetry: /telemetry/current.json</span>
-      </div>
-      <div class="links">
-        <a href="/telemetry/current.json" target="_blank" rel="noreferrer">Telemetry JSON</a>
-        <a href="/playlist.m3u" target="_blank" rel="noreferrer">RTSP Playlist</a>
-      </div>
-      <p class="hint">Each tile below prefers direct HLS playback on browsers with native support and falls back to the MediaMTX HLS page elsewhere. For NVR apps, Home Assistant, VLC, or ffplay, use the RTSP links shown inside each card.</p>
-    </section>
-    <section class="grid" id="grid"></section>
-  </main>
-  <script>
-    const maxChannels = ${MAX_CHANNELS};
-    const host = window.location.hostname || "127.0.0.1";
-    const hlsPort = ${HLS_PORT};
-    const rtspPort = ${RTSP_PORT};
-    const webRtcEnabled = ${WEBRTC_ENABLED};
-    const webRtcPort = ${WEBRTC_PORT};
-    const grid = document.getElementById("grid");
-    const supportsNativeHls = (() => {
-      const video = document.createElement("video");
-      return Boolean(
-        video.canPlayType("application/vnd.apple.mpegurl") ||
-        video.canPlayType("application/x-mpegURL"),
-      );
-    })();
-
-    const setStatus = (node, message) => {
-      if (!message) {
-        node.textContent = "";
-        node.dataset.state = "hidden";
-        return;
-      }
-      node.textContent = message;
-      node.dataset.state = "visible";
-    };
-
-    const createNativeHlsPlayer = (container, playlistUrl, channelLabel) => {
-      const video = document.createElement("video");
-      const status = document.createElement("div");
-      status.className = "player-status";
-      status.dataset.state = "hidden";
-
-      video.controls = true;
-      video.autoplay = true;
-      video.muted = true;
-      video.playsInline = true;
-      video.setAttribute("aria-label", channelLabel + " live stream");
-
-      video.addEventListener("loadeddata", () => {
-        setStatus(status, "");
-      });
-
-      video.addEventListener("error", () => {
-        setStatus(status, "Playback error. Open the HLS page for this channel.");
-      });
-
-      video.addEventListener("stalled", () => {
-        setStatus(status, "Stream stalled. Retrying…");
-      });
-
-      video.addEventListener("waiting", () => {
-        setStatus(status, "Waiting for live video…");
-      });
-
-      video.addEventListener("playing", () => {
-        setStatus(status, "");
-      });
-
-      video.src = playlistUrl;
-      const playPromise = video.play();
-      if (playPromise && typeof playPromise.catch === "function") {
-        playPromise.catch(() => {
-          setStatus(status, "Autoplay blocked. Use controls to start playback.");
-        });
-      }
-
-      container.appendChild(video);
-      container.appendChild(status);
-    };
-
-    const createIframePlayer = (container, hlsUrl, channelLabel) => {
-      const iframe = document.createElement("iframe");
-      iframe.loading = "lazy";
-      iframe.src = hlsUrl + "?controls=1&muted=1&autoplay=1&playsinline=1";
-      iframe.title = channelLabel;
-      container.appendChild(iframe);
-    };
-
-    for (let ch = 1; ch <= maxChannels; ch += 1) {
-      const hlsUrl = "http://" + host + ":" + hlsPort + "/ch" + ch;
-      const playlistUrl = hlsUrl + "/index.m3u8";
-      const rtspUrl = "rtsp://" + host + ":" + rtspPort + "/ch" + ch;
-      const webRtcUrl = "http://" + host + ":" + webRtcPort + "/ch" + ch;
-      const card = document.createElement("article");
-      const player = document.createElement("div");
-      const channelLabel = "Channel " + ch;
-      card.className = "card";
-      player.className = "player";
-      card.innerHTML =
-        '<div class="card-header"><h2>' + channelLabel + '</h2><code>' + rtspUrl + '</code></div>' +
-        '<div class="card-links">' +
-        '<a href="' + hlsUrl + '" target="_blank" rel="noreferrer">Open HLS page</a>' +
-        '<a href="' + playlistUrl + '" target="_blank" rel="noreferrer">Open HLS playlist</a>' +
-        (webRtcEnabled ? '<a href="' + webRtcUrl + '" target="_blank" rel="noreferrer">Open WebRTC page</a>' : '') +
-        "</div>";
-      if (supportsNativeHls) {
-        createNativeHlsPlayer(player, playlistUrl, channelLabel);
-      } else {
-        createIframePlayer(player, hlsUrl, channelLabel);
-      }
-      card.insertBefore(player, card.querySelector(".card-links"));
-      grid.appendChild(card);
-    }
-  </script>
-</body>
-</html>
+  install -m 0644 "$SCRIPT_DIR/assets/dashboard/index.html" "$FILE_HTTP_ROOT/index.html"
+  install -m 0644 "$SCRIPT_DIR/assets/dashboard/style.css" "$FILE_HTTP_ROOT/style.css"
+  install -m 0644 "$SCRIPT_DIR/assets/dashboard/dashboard.js" "$FILE_HTTP_ROOT/dashboard.js"
+  cat > "$FILE_HTTP_ROOT/dashboard-config.js" <<EOF
+window.PDVR_CONFIG = { maxChannels: ${MAX_CHANNELS}, rtspPort: ${RTSP_PUBLIC_PORT}, hlsPort: ${HLS_PUBLIC_PORT}, webRtcEnabled: ${WEBRTC_ENABLED}, webRtcPort: ${WEBRTC_PUBLIC_PORT} };
 EOF
-
   {
     echo "#EXTM3U"
     for ch in $(channel_numbers); do
       echo "#EXTINF:-1,Channel ${ch}"
-      echo "rtsp://${HOST_IP}:${RTSP_PORT}/ch${ch}"
+      echo "rtsp://${HOST_IP}:${RTSP_PUBLIC_PORT}/ch${ch}"
     done
   } > "$FILE_HTTP_ROOT/playlist.m3u"
 }
@@ -487,6 +257,10 @@ if [[ "$FILE_HTTP_ENABLED" != "0" && "$FILE_HTTP_ENABLED" != "1" ]]; then
   echo "FILE_HTTP_ENABLED must be 0 or 1" >&2
   exit 1
 fi
+if [[ "$FILE_HTTP_ENABLED" == "1" && ! -f "$SAFE_STATIC_SERVER" ]]; then
+  echo "Missing safe static server: $SAFE_STATIC_SERVER" >&2
+  exit 1
+fi
 if [[ "$API_ENABLED" != "0" && "$API_ENABLED" != "1" ]]; then
   echo "API_ENABLED must be 0 or 1" >&2
   exit 1
@@ -524,11 +298,17 @@ if ! [[ "$SNAPSHOT_INTERVAL_SECONDS" =~ ^[0-9]+$ ]] || \
    ! [[ "$SNAPSHOT_QUALITY" =~ ^[0-9]+$ ]] || \
    ! [[ "$MAX_CHANNELS" =~ ^[0-9]+$ ]] || \
    ! [[ "$RTSP_PORT" =~ ^[0-9]+$ ]] || \
+   ! [[ "$RTSP_PUBLIC_PORT" =~ ^[0-9]+$ ]] || \
    ! [[ "$API_PORT" =~ ^[0-9]+$ ]] || \
+   ! [[ "$API_PUBLIC_PORT" =~ ^[0-9]+$ ]] || \
    ! [[ "$HLS_PORT" =~ ^[0-9]+$ ]] || \
+   ! [[ "$HLS_PUBLIC_PORT" =~ ^[0-9]+$ ]] || \
    ! [[ "$WEBRTC_PORT" =~ ^[0-9]+$ ]] || \
+   ! [[ "$WEBRTC_PUBLIC_PORT" =~ ^[0-9]+$ ]] || \
    ! [[ "$WEBRTC_UDP_PORT" =~ ^[0-9]+$ ]] || \
+   ! [[ "$WEBRTC_UDP_PUBLIC_PORT" =~ ^[0-9]+$ ]] || \
    ! [[ "$FILE_HTTP_PORT" =~ ^[0-9]+$ ]] || \
+   ! [[ "$FILE_HTTP_PUBLIC_PORT" =~ ^[0-9]+$ ]] || \
    ! [[ "$TELEMETRY_STATUS_SECONDS" =~ ^[0-9]+$ ]] || \
    ! [[ "$TELEMETRY_INTERVAL_SECONDS" =~ ^[0-9]+$ ]] || \
    ! [[ "$TELEMETRY_INFO_INTERVAL_SECONDS" =~ ^[0-9]+$ ]] || \
@@ -545,7 +325,7 @@ if (( MAX_CHANNELS < 1 || MAX_CHANNELS > 64 )); then
   echo "MAX_CHANNELS must be between 1 and 64" >&2
   exit 1
 fi
-if (( RTSP_PORT < 1 || RTSP_PORT > 65535 || API_PORT < 1 || API_PORT > 65535 || HLS_PORT < 1 || HLS_PORT > 65535 || WEBRTC_PORT < 1 || WEBRTC_PORT > 65535 || WEBRTC_UDP_PORT < 1 || WEBRTC_UDP_PORT > 65535 )); then
+if (( RTSP_PORT < 1 || RTSP_PORT > 65535 || RTSP_PUBLIC_PORT < 1 || RTSP_PUBLIC_PORT > 65535 || API_PORT < 1 || API_PORT > 65535 || API_PUBLIC_PORT < 1 || API_PUBLIC_PORT > 65535 || HLS_PORT < 1 || HLS_PORT > 65535 || HLS_PUBLIC_PORT < 1 || HLS_PUBLIC_PORT > 65535 || WEBRTC_PORT < 1 || WEBRTC_PORT > 65535 || WEBRTC_PUBLIC_PORT < 1 || WEBRTC_PUBLIC_PORT > 65535 || WEBRTC_UDP_PORT < 1 || WEBRTC_UDP_PORT > 65535 || WEBRTC_UDP_PUBLIC_PORT < 1 || WEBRTC_UDP_PUBLIC_PORT > 65535 )); then
   echo "RTSP, API, HLS, and WebRTC ports must be between 1 and 65535" >&2
   exit 1
 fi
@@ -560,7 +340,7 @@ if (( SNAPSHOT_QUALITY < 2 || SNAPSHOT_QUALITY > 31 )); then
   exit 1
 fi
 
-if (( FILE_HTTP_PORT < 1 || FILE_HTTP_PORT > 65535 )); then
+if (( FILE_HTTP_PORT < 1 || FILE_HTTP_PORT > 65535 || FILE_HTTP_PUBLIC_PORT < 1 || FILE_HTTP_PUBLIC_PORT > 65535 )); then
   echo "FILE_HTTP_PORT must be between 1 and 65535" >&2
   exit 1
 fi
@@ -593,12 +373,24 @@ if [[ "$TELEMETRY_ENABLED" == "1" ]]; then
 fi
 
 ensure_mediamtx() {
-  if [[ -x "$MEDIAMTX_BIN" ]]; then
+  if [[ -n "$MEDIAMTX_BIN" ]]; then
+    [[ -x "$MEDIAMTX_BIN" ]] || { echo "MEDIAMTX_BIN is not executable: $MEDIAMTX_BIN" >&2; exit 1; }
     return
   fi
+  if command -v mediamtx >/dev/null 2>&1; then
+    MEDIAMTX_BIN="$(command -v mediamtx)"
+    return
+  fi
+  if [[ -x "$BIN_DIR/mediamtx" ]]; then
+    MEDIAMTX_BIN="$BIN_DIR/mediamtx"
+    return
+  fi
+  if [[ "$MEDIAMTX_DOWNLOAD" != "1" ]]; then
+    echo "MediaMTX binary not found. Set MEDIAMTX_BIN, install mediamtx, or set MEDIAMTX_DOWNLOAD=1." >&2
+    exit 1
+  fi
 
-  local os arch tag version tarball url tmpdir
-  os="linux"
+  local arch tarball url tmpdir checksum_line
   case "$(uname -m)" in
     x86_64) arch="amd64" ;;
     aarch64|arm64) arch="arm64" ;;
@@ -608,24 +400,26 @@ ensure_mediamtx() {
       ;;
   esac
 
-  tag="${MEDIAMTX_VERSION:-}"
-  if [[ -z "$tag" ]]; then
-    tag="$(curl -fsSL https://api.github.com/repos/bluenviron/mediamtx/releases/latest | sed -n 's/.*"tag_name": "\([^"]*\)".*/\1/p' | head -n1)"
-  fi
-  if [[ -z "$tag" ]]; then
-    echo "Failed to resolve MediaMTX version" >&2
-    exit 1
-  fi
+  tarball="mediamtx_${MEDIAMTX_VERSION}_linux_${arch}.tar.gz"
+  url="https://github.com/bluenviron/mediamtx/releases/download/${MEDIAMTX_VERSION}/${tarball}"
 
-  version="${tag#v}"
-  tarball="mediamtx_${tag}_${os}_${arch}.tar.gz"
-  url="https://github.com/bluenviron/mediamtx/releases/download/${tag}/${tarball}"
-
-  echo "Downloading MediaMTX ${tag} (${arch})..."
+  echo "Downloading MediaMTX ${MEDIAMTX_VERSION} (${arch})..."
   tmpdir="$(mktemp -d)"
+  trap 'rm -rf "$tmpdir"' RETURN
   curl -fsSL "$url" -o "$tmpdir/mediamtx.tar.gz"
+  if [[ -n "$MEDIAMTX_SHA256" ]]; then
+    printf '%s  %s\n' "$MEDIAMTX_SHA256" "$tmpdir/mediamtx.tar.gz" | sha256sum -c -
+  else
+    curl -fsSL "https://github.com/bluenviron/mediamtx/releases/download/${MEDIAMTX_VERSION}/checksums.sha256" -o "$tmpdir/checksums.sha256"
+    checksum_line="$(grep "${tarball//./\\.}\$" "$tmpdir/checksums.sha256" | head -n1)"
+    [[ -n "$checksum_line" ]] || { echo "No checksum found for $tarball" >&2; exit 1; }
+    checksum="$(awk '{print $1}' <<< "$checksum_line")"
+    printf '%s  %s\n' "$checksum" "$tmpdir/mediamtx.tar.gz" | sha256sum -c -
+  fi
   tar -xzf "$tmpdir/mediamtx.tar.gz" -C "$tmpdir"
+  MEDIAMTX_BIN="$BIN_DIR/mediamtx"
   install -m 755 "$tmpdir/mediamtx" "$MEDIAMTX_BIN"
+  trap - RETURN
   rm -rf "$tmpdir"
 }
 
@@ -642,14 +436,29 @@ done
 
 write_mediamtx_config
 
+# shellcheck disable=SC2329
 cleanup() {
+  local exit_code="${1:-0}"
   trap - EXIT INT TERM
-  for pid in "${pids[@]:-}"; do
+  terminate_pid() {
+    local pid="$1" child
+    while read -r child; do
+      [[ -n "$child" ]] || continue
+      terminate_pid "$child"
+    done < <(pgrep -P "$pid" 2>/dev/null || true)
     kill "$pid" >/dev/null 2>&1 || true
+  }
+  for pid in "${pids[@]:-}"; do
+    terminate_pid "$pid"
   done
   wait >/dev/null 2>&1 || true
+  if (( exit_code != 0 )); then
+    exit "$exit_code"
+  fi
 }
-trap cleanup EXIT INT TERM
+trap 'cleanup 0' EXIT
+trap 'cleanup 143' TERM
+trap 'cleanup 130' INT
 
 "$MEDIAMTX_BIN" "$MTX_CONF" >"$LOG_DIR/mediamtx.log" 2>&1 &
 register_pid "$!" 1
@@ -717,8 +526,10 @@ fi
 if [[ "$FILE_HTTP_ENABLED" == "1" ]]; then
   (
     while true; do
-      cd "$FILE_HTTP_ROOT"
-      python3 -m http.server "$FILE_HTTP_PORT" --bind "$FILE_HTTP_BIND" || true
+      python3 "$SAFE_STATIC_SERVER" \
+        --directory "$FILE_HTTP_ROOT" \
+        --port "$FILE_HTTP_PORT" \
+        --bind "$FILE_HTTP_BIND" || true
       sleep 1
     done
   ) >"$LOG_DIR/file_http.log" 2>&1 &
@@ -738,32 +549,32 @@ if [[ "$SNAPSHOTS_ENABLED" == "1" ]]; then
   echo "Snapshots enabled: every ${SNAPSHOT_INTERVAL_SECONDS}s -> $SNAPSHOT_DIR/ch*.jpg"
 fi
 if [[ "$FILE_HTTP_ENABLED" == "1" ]]; then
-  echo "File HTTP endpoint: http://${HOST_IP}:${FILE_HTTP_PORT}/"
-  echo "Snapshot URL example: http://${HOST_IP}:${FILE_HTTP_PORT}/snapshots/ch1.jpg"
+  echo "File HTTP endpoint: http://${HOST_IP}:${FILE_HTTP_PUBLIC_PORT}/"
+  echo "Snapshot URL example: http://${HOST_IP}:${FILE_HTTP_PUBLIC_PORT}/snapshots/ch1.jpg"
   if [[ "$DASHBOARD_ENABLED" == "1" ]]; then
-    echo "Browser dashboard: http://${HOST_IP}:${FILE_HTTP_PORT}/"
+    echo "Browser dashboard: http://${HOST_IP}:${FILE_HTTP_PUBLIC_PORT}/"
   else
     echo "Dashboard disabled: enable DASHBOARD_ENABLED=1 for a viewer landing page on ${FILE_HTTP_PORT}"
   fi
 fi
 if [[ "$API_ENABLED" == "1" ]]; then
-  echo "MediaMTX API: http://${HOST_IP}:${API_PORT}/"
+  echo "MediaMTX API: http://${HOST_IP}:${API_PUBLIC_PORT}/"
 fi
 if [[ "$TELEMETRY_ENABLED" == "1" ]]; then
   echo "Telemetry JSON: $TELEMETRY_DIR/current.json"
   echo "Health policy: enabled=$HEALTH_ENABLED packet_stall=${PACKET_STALL_SECONDS}s restart_on_stall=$RESTART_ON_STALL"
-  if [[ "$FILE_HTTP_ENABLED" == "1" && "$FILE_HTTP_ROOT" == "$RUN_DIR" ]]; then
-    echo "Telemetry URL example: http://${HOST_IP}:${FILE_HTTP_PORT}/telemetry/current.json"
+  if [[ "$FILE_HTTP_ENABLED" == "1" && "$FILE_HTTP_ROOT" == "$PUBLIC_DIR" ]]; then
+    echo "Telemetry URL example: http://${HOST_IP}:${FILE_HTTP_PUBLIC_PORT}/telemetry/current.json"
   fi
 fi
 if [[ "$WEBRTC_ENABLED" == "1" ]]; then
-  echo "WebRTC page example: http://${HOST_IP}:${WEBRTC_PORT}/ch1"
+  echo "WebRTC page example: http://${HOST_IP}:${WEBRTC_PUBLIC_PORT}/ch1"
 fi
 echo "RTSP examples:"
-echo "  rtsp://${HOST_IP}:${RTSP_PORT}/ch1"
-echo "  rtsp://${HOST_IP}:${RTSP_PORT}/ch${MAX_CHANNELS}"
-echo "HLS page example: http://${HOST_IP}:${HLS_PORT}/ch1/"
-echo "HLS playlist example: http://${HOST_IP}:${HLS_PORT}/ch1/index.m3u8"
+echo "  rtsp://${HOST_IP}:${RTSP_PUBLIC_PORT}/ch1"
+echo "  rtsp://${HOST_IP}:${RTSP_PUBLIC_PORT}/ch${MAX_CHANNELS}"
+echo "HLS page example: http://${HOST_IP}:${HLS_PUBLIC_PORT}/ch1/"
+echo "HLS playlist example: http://${HOST_IP}:${HLS_PUBLIC_PORT}/ch1/index.m3u8"
 echo
 
 args=(
@@ -808,15 +619,15 @@ if [[ "$RESTART_ON_STALL" == "1" ]]; then
   args+=(--restart-on-stall)
 fi
 
-if [[ "$SUPERVISE_CHILDREN" == "1" ]]; then
-  "$BIN" "${args[@]}" &
-  register_pid "$!" 1
+"$BIN" "${args[@]}" &
+demux_pid="$!"
+register_pid "$demux_pid" 1
 
+if [[ "$SUPERVISE_CHILDREN" == "1" ]]; then
   while true; do
     for pid in "${core_pids[@]}"; do
       if ! kill -0 "$pid" >/dev/null 2>&1; then
-        wait "$pid"
-        status=$?
+        if wait "$pid"; then status=0; else status=$?; fi
         echo "Core process exited: pid=$pid status=$status" >&2
         exit "$status"
       fi
@@ -825,4 +636,4 @@ if [[ "$SUPERVISE_CHILDREN" == "1" ]]; then
   done
 fi
 
-exec "$BIN" "${args[@]}"
+wait "$demux_pid"

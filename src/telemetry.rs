@@ -1,29 +1,47 @@
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
+    mpsc::{self, RecvTimeoutError},
     Arc, Mutex,
 };
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const MAX_ENDPOINT_BYTES: usize = 1024 * 1024;
+const FETCH_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 #[derive(Clone, Default)]
 pub struct ChannelDemuxStats {
     pub packets_written: u64,
     pub bytes_video: u64,
     pub last_packet_at: Option<u64>,
+    pub packets_recorded: u64,
+    pub packets_fifo_delivered: u64,
+    pub packets_fifo_dropped: u64,
+    pub last_recorded_at: Option<u64>,
+    pub last_fifo_delivered_at: Option<u64>,
 }
 
 #[derive(Clone, Default)]
 pub struct DemuxStatsSnapshot {
     pub packets_total: u64,
+    pub packets_valid: u64,
     pub packets_written: u64,
     pub bytes_in: u64,
     pub bytes_video: u64,
     pub channels: BTreeMap<u8, ChannelDemuxStats>,
+    pub packets_parsed: u64,
+    pub packets_recorded: u64,
+    pub packets_fifo_delivered: u64,
+    pub packets_fifo_dropped: u64,
+    pub last_parsed_at: Option<u64>,
+    pub last_recorded_at: Option<u64>,
+    pub last_fifo_delivered_at: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -65,6 +83,7 @@ pub struct TelemetrySnapshot {
     pub last_status_fetch_at: Option<u64>,
     pub last_info_fetch_at: Option<u64>,
     pub last_error: Option<String>,
+    pub last_info_error: Option<String>,
     pub health: Option<HealthReport>,
 }
 
@@ -122,22 +141,48 @@ pub fn start_worker(
 
             if should_fetch_info {
                 last_info_attempt = Some(now);
-                match fetch_endpoint(&cfg, "info.cgi", Some(cfg.status_seconds)) {
+                match fetch_endpoint(&cfg, "info.cgi", Some(cfg.status_seconds), &thread_running) {
                     Ok(body) => {
-                        state.info = parse_info_body(&body);
-                        state.last_info_fetch_at = Some(now_unix_secs());
-                        state.last_error = None;
+                        let info = parse_info_body(&body);
+                        if info.is_empty() {
+                            state.last_info_error =
+                                Some("info.cgi: empty or malformed response".to_string());
+                        } else {
+                            state.info = info;
+                            state.last_info_fetch_at = Some(now_unix_secs());
+                            state.last_info_error = None;
+                        }
                     }
-                    Err(e) => state.last_error = Some(format!("info.cgi: {e}")),
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => break,
+                    Err(e) => {
+                        let error = format!("info.cgi: {e}");
+                        state.last_info_error = Some(error);
+                    }
                 }
             }
 
-            match fetch_endpoint(&cfg, "status.cgi", Some(cfg.status_seconds)) {
+            if !thread_running.load(Ordering::SeqCst) {
+                break;
+            }
+            match fetch_endpoint(
+                &cfg,
+                "status.cgi",
+                Some(cfg.status_seconds),
+                &thread_running,
+            ) {
                 Ok(body) => {
-                    merge_status_body(&mut state.status, &body);
-                    state.last_status_fetch_at = Some(now_unix_secs());
-                    state.last_error = None;
+                    let mut sample = BTreeMap::new();
+                    merge_status_body(&mut sample, &body);
+                    if status_sample_is_complete(&sample) {
+                        merge_status_body(&mut state.status, &body);
+                        state.last_status_fetch_at = Some(now_unix_secs());
+                        state.last_error = None;
+                    } else {
+                        state.last_error =
+                            Some("status.cgi: empty or truncated response".to_string());
+                    }
                 }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => break,
                 Err(e) => state.last_error = Some(format!("status.cgi: {e}")),
             }
 
@@ -234,35 +279,61 @@ pub fn evaluate_health(
             format!("telemetry_error:{error}"),
         );
     }
-
-    if let Some(disk) = telemetry.status.get("HardDiskOK") {
-        if !disk.eq_ignore_ascii_case("ok") {
-            mark(
-                &mut level,
-                HealthLevel::Critical,
-                &mut reasons,
-                format!("disk:{disk}"),
-            );
-        }
-    }
-
-    if let Some(record_on) = telemetry.status.get("RecordOn") {
-        if !record_on.eq_ignore_ascii_case("yes") {
-            mark(
-                &mut level,
-                HealthLevel::Warning,
-                &mut reasons,
-                format!("recording:{record_on}"),
-            );
-        }
-    }
-
-    if demux.packets_written == 0 {
+    if let Some(error) = &telemetry.last_info_error {
         mark(
             &mut level,
             HealthLevel::Warning,
             &mut reasons,
+            format!("dvr_info_unavailable:{error}"),
+        );
+    }
+
+    match telemetry.status.get("HardDiskOK") {
+        Some(disk) if disk.eq_ignore_ascii_case("ok") => {}
+        Some(disk) => mark(
+            &mut level,
+            HealthLevel::Critical,
+            &mut reasons,
+            format!("disk:{disk}"),
+        ),
+        None => mark(
+            &mut level,
+            HealthLevel::Critical,
+            &mut reasons,
+            "status_missing:HardDiskOK".to_string(),
+        ),
+    }
+
+    match telemetry.status.get("RecordOn") {
+        Some(record_on) if record_on.eq_ignore_ascii_case("yes") => {}
+        Some(record_on) => mark(
+            &mut level,
+            HealthLevel::Warning,
+            &mut reasons,
+            format!("recording:{record_on}"),
+        ),
+        None => mark(
+            &mut level,
+            HealthLevel::Critical,
+            &mut reasons,
+            "status_missing:RecordOn".to_string(),
+        ),
+    }
+
+    if demux.packets_valid == 0 {
+        mark(
+            &mut level,
+            HealthLevel::Critical,
+            &mut reasons,
             "video_packets_not_seen".to_string(),
+        );
+    }
+    if demux.packets_fifo_dropped > 0 {
+        mark(
+            &mut level,
+            HealthLevel::Warning,
+            &mut reasons,
+            format!("fifo_packets_dropped:{}", demux.packets_fifo_dropped),
         );
     }
 
@@ -322,8 +393,19 @@ fn fetch_endpoint(
     cfg: &TelemetryConfig,
     endpoint: &str,
     max_time: Option<u64>,
+    running: &AtomicBool,
 ) -> io::Result<String> {
-    let mut cmd = Command::new("curl");
+    fetch_endpoint_with_program(cfg, endpoint, max_time, running, OsStr::new("curl"))
+}
+
+fn fetch_endpoint_with_program(
+    cfg: &TelemetryConfig,
+    endpoint: &str,
+    max_time: Option<u64>,
+    running: &AtomicBool,
+    program: &OsStr,
+) -> io::Result<String> {
+    let mut cmd = Command::new(program);
     cmd.arg("-sS").arg("--fail").arg("--digest");
     if let Some(seconds) = max_time {
         if seconds > 0 {
@@ -339,19 +421,143 @@ fn fetch_endpoint(
         endpoint
     ));
     cmd.stdout(Stdio::piped());
-    cmd.stderr(Stdio::piped());
-
-    let output = cmd.output()?;
-    if output.status.success() || (max_time.unwrap_or(0) > 0 && output.status.code() == Some(28)) {
-        return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
+    cmd.stderr(Stdio::null());
+    let mut child = cmd.spawn()?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| io::Error::other("curl stdout was not captured"))?;
+    let (tx, rx) = mpsc::sync_channel::<io::Result<Vec<u8>>>(1);
+    let reader = thread::spawn(move || {
+        let mut reader = io::BufReader::new(stdout);
+        let mut body = Vec::new();
+        let mut chunk = [0_u8; 8192];
+        loop {
+            match reader.read(&mut chunk) {
+                Ok(0) => {
+                    let _ = tx.send(Ok(body));
+                    break;
+                }
+                Ok(n) => {
+                    if body.len().saturating_add(n) > MAX_ENDPOINT_BYTES {
+                        let _ = tx.send(Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "endpoint response exceeds capture limit",
+                        )));
+                        break;
+                    }
+                    body.extend_from_slice(&chunk[..n]);
+                }
+                Err(e) => {
+                    let _ = tx.send(Err(e));
+                    break;
+                }
+            }
+        }
+    });
+    let started = Instant::now();
+    let deadline =
+        max_time.map(|seconds| started + Duration::from_secs(seconds.saturating_add(1).max(1)));
+    let body = loop {
+        if !running.load(Ordering::SeqCst) {
+            terminate_child(&mut child);
+            drop(rx);
+            let _ = reader.join();
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "telemetry fetch cancelled",
+            ));
+        }
+        match rx.recv_timeout(FETCH_POLL_INTERVAL) {
+            Ok(Ok(body)) => break body,
+            Ok(Err(e)) => {
+                terminate_child(&mut child);
+                drop(rx);
+                let _ = reader.join();
+                return Err(e);
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                if deadline.is_some_and(|limit| Instant::now() >= limit) {
+                    terminate_child(&mut child);
+                    drop(rx);
+                    let _ = reader.join();
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "telemetry fetch exceeded its deadline",
+                    ));
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                terminate_child(&mut child);
+                drop(rx);
+                let _ = reader.join();
+                return Err(io::Error::other("telemetry reader disconnected"));
+            }
+        }
+    };
+    let status = child.wait()?;
+    let _ = reader.join();
+    if status.success()
+        || (endpoint == "status.cgi"
+            && status.code() == Some(28)
+            && status_sample_is_complete(&status_values(&body)))
+    {
+        return Ok(String::from_utf8_lossy(&body).into_owned());
     }
 
-    let stderr = String::from_utf8_lossy(&output.stderr);
     Err(io::Error::other(format!(
-        "curl exited with {}: {}",
-        output.status,
-        stderr.trim()
+        "curl exited with {} for {}",
+        status, endpoint
     )))
+}
+
+fn terminate_child(child: &mut Child) {
+    match child.try_wait() {
+        Ok(Some(_)) => {}
+        Ok(None) | Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn status_values(body: &[u8]) -> BTreeMap<String, String> {
+    let mut values = BTreeMap::new();
+    merge_status_body(&mut values, &String::from_utf8_lossy(body));
+    values
+}
+
+fn status_sample_is_complete(values: &BTreeMap<String, String>) -> bool {
+    let Some(disk) = values.get("HardDiskOK") else {
+        return false;
+    };
+    let Some(recording) = values.get("RecordOn") else {
+        return false;
+    };
+    valid_status_value(disk, &["ok", "fail", "error", "normal", "warning", "bad"])
+        && valid_status_value(
+            recording,
+            &[
+                "yes",
+                "no",
+                "on",
+                "off",
+                "true",
+                "false",
+                "recording",
+                "standby",
+            ],
+        )
+}
+
+fn valid_status_value(value: &str, allowed: &[&str]) -> bool {
+    let normalized = value.trim();
+    !normalized.is_empty()
+        && normalized.len() <= 64
+        && !normalized.chars().any(char::is_control)
+        && allowed
+            .iter()
+            .any(|candidate| normalized.eq_ignore_ascii_case(candidate))
 }
 
 #[cfg(test)]
@@ -464,6 +670,8 @@ fn current_json(base_url: &str, state: &TelemetrySnapshot, demux: &DemuxStatsSna
     push_optional_u64(&mut out, state.last_info_fetch_at);
     out.push_str(",\n    \"last_error\": ");
     push_optional_string(&mut out, state.last_error.as_deref());
+    out.push_str(",\n    \"last_info_error\": ");
+    push_optional_string(&mut out, state.last_info_error.as_deref());
     out.push_str("\n  },\n  \"health\": ");
     push_health_report(&mut out, state.health.as_ref());
     out.push_str("\n}\n");
@@ -488,12 +696,28 @@ fn push_health_report(out: &mut String, health: Option<&HealthReport>) {
 fn push_demux_stats(out: &mut String, demux: &DemuxStatsSnapshot) {
     out.push_str("{\n    \"packets_total\": ");
     out.push_str(&demux.packets_total.to_string());
+    out.push_str(",\n    \"packets_valid\": ");
+    out.push_str(&demux.packets_valid.to_string());
     out.push_str(",\n    \"packets_written\": ");
     out.push_str(&demux.packets_written.to_string());
     out.push_str(",\n    \"bytes_in\": ");
     out.push_str(&demux.bytes_in.to_string());
     out.push_str(",\n    \"bytes_video\": ");
     out.push_str(&demux.bytes_video.to_string());
+    out.push_str(",\n    \"packets_parsed\": ");
+    out.push_str(&demux.packets_parsed.to_string());
+    out.push_str(",\n    \"packets_recorded\": ");
+    out.push_str(&demux.packets_recorded.to_string());
+    out.push_str(",\n    \"packets_fifo_delivered\": ");
+    out.push_str(&demux.packets_fifo_delivered.to_string());
+    out.push_str(",\n    \"packets_fifo_dropped\": ");
+    out.push_str(&demux.packets_fifo_dropped.to_string());
+    out.push_str(",\n    \"last_parsed_at\": ");
+    push_optional_u64(out, demux.last_parsed_at);
+    out.push_str(",\n    \"last_recorded_at\": ");
+    push_optional_u64(out, demux.last_recorded_at);
+    out.push_str(",\n    \"last_fifo_delivered_at\": ");
+    push_optional_u64(out, demux.last_fifo_delivered_at);
     out.push_str(",\n    \"channels\": {");
     for (idx, (channel, stats)) in demux.channels.iter().enumerate() {
         if idx == 0 {
@@ -507,8 +731,18 @@ fn push_demux_stats(out: &mut String, demux: &DemuxStatsSnapshot) {
         out.push_str(&stats.packets_written.to_string());
         out.push_str(", \"bytes_video\": ");
         out.push_str(&stats.bytes_video.to_string());
+        out.push_str(", \"packets_recorded\": ");
+        out.push_str(&stats.packets_recorded.to_string());
+        out.push_str(", \"packets_fifo_delivered\": ");
+        out.push_str(&stats.packets_fifo_delivered.to_string());
+        out.push_str(", \"packets_fifo_dropped\": ");
+        out.push_str(&stats.packets_fifo_dropped.to_string());
         out.push_str(", \"last_packet_at\": ");
         push_optional_u64(out, stats.last_packet_at);
+        out.push_str(", \"last_recorded_at\": ");
+        push_optional_u64(out, stats.last_recorded_at);
+        out.push_str(", \"last_fifo_delivered_at\": ");
+        push_optional_u64(out, stats.last_fifo_delivered_at);
         out.push_str(" }");
     }
     if !demux.channels.is_empty() {
@@ -591,6 +825,42 @@ mod tests {
     use super::*;
     use std::io::Read;
 
+    #[cfg(unix)]
+    fn fake_curl(dir: &Path, body: &str, status: i32, sleep: bool) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("fake-curl.sh");
+        let script = if sleep {
+            format!("#!/bin/sh\nprintf '%s' '{body}'\nexec sleep 30\n")
+        } else if body.is_empty() {
+            format!("#!/bin/sh\nexit {status}\n")
+        } else {
+            format!("#!/bin/sh\nprintf '%s' '{body}'\nexit {status}\n")
+        };
+        fs::write(&path, script).expect("write fake curl");
+        let mut permissions = fs::metadata(&path)
+            .expect("fake curl metadata")
+            .permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&path, permissions).expect("chmod fake curl");
+        path
+    }
+
+    fn telemetry_config() -> TelemetryConfig {
+        TelemetryConfig {
+            base_url: "http://fixture".to_string(),
+            user: None,
+            password: None,
+            telemetry_dir: std::env::temp_dir(),
+            status_seconds: 1,
+            status_interval_seconds: 1,
+            info_interval_seconds: 1,
+            health_enabled: true,
+            health_check_interval_seconds: 1,
+            packet_stall_seconds: 1,
+            shared_telemetry: None,
+        }
+    }
+
     #[test]
     fn parse_status_merges_partial_updates() {
         let mut values =
@@ -663,7 +933,7 @@ mod tests {
             .insert("RecordOn".to_string(), "Yes".to_string());
 
         let mut demux = DemuxStatsSnapshot {
-            packets_written: 10,
+            packets_valid: 10,
             ..DemuxStatsSnapshot::default()
         };
         demux.channels.insert(
@@ -672,6 +942,7 @@ mod tests {
                 packets_written: 10,
                 bytes_video: 100,
                 last_packet_at: Some(99),
+                ..ChannelDemuxStats::default()
             },
         );
 
@@ -694,7 +965,7 @@ mod tests {
             .insert("RecordOn".to_string(), "No".to_string());
 
         let mut demux = DemuxStatsSnapshot {
-            packets_written: 1,
+            packets_valid: 1,
             ..DemuxStatsSnapshot::default()
         };
         demux.channels.insert(
@@ -703,6 +974,7 @@ mod tests {
                 packets_written: 1,
                 bytes_video: 10,
                 last_packet_at: Some(50),
+                ..ChannelDemuxStats::default()
             },
         );
 
@@ -718,6 +990,64 @@ mod tests {
             .reasons
             .iter()
             .any(|r| r.starts_with("ch2_packet_stall")));
+    }
+
+    #[test]
+    fn evaluate_health_reports_optional_info_failure_as_warning() {
+        let mut telemetry = TelemetrySnapshot {
+            last_status_fetch_at: Some(100),
+            last_info_error: Some("info.cgi: connection refused".to_string()),
+            ..TelemetrySnapshot::default()
+        };
+        telemetry
+            .status
+            .insert("HardDiskOK".to_string(), "Ok".to_string());
+        telemetry
+            .status
+            .insert("RecordOn".to_string(), "Yes".to_string());
+
+        let demux = DemuxStatsSnapshot {
+            packets_valid: 1,
+            ..DemuxStatsSnapshot::default()
+        };
+        let health = evaluate_health(&telemetry, &demux, 100, true, 20, 15);
+
+        assert_eq!(health.level, HealthLevel::Warning);
+        assert!(health
+            .reasons
+            .iter()
+            .any(|reason| reason == "dvr_info_unavailable:info.cgi: connection refused"));
+        assert!(!health
+            .reasons
+            .iter()
+            .any(|reason| reason.starts_with("telemetry_error:")));
+    }
+
+    #[test]
+    fn evaluate_health_reports_fifo_drops_as_warning_with_cumulative_count() {
+        let mut telemetry = TelemetrySnapshot {
+            last_status_fetch_at: Some(100),
+            ..TelemetrySnapshot::default()
+        };
+        telemetry
+            .status
+            .insert("HardDiskOK".to_string(), "Ok".to_string());
+        telemetry
+            .status
+            .insert("RecordOn".to_string(), "Yes".to_string());
+
+        let demux = DemuxStatsSnapshot {
+            packets_valid: 1,
+            packets_fifo_dropped: 7,
+            ..DemuxStatsSnapshot::default()
+        };
+        let health = evaluate_health(&telemetry, &demux, 100, true, 20, 15);
+
+        assert_eq!(health.level, HealthLevel::Warning);
+        assert!(health
+            .reasons
+            .iter()
+            .any(|reason| reason == "fifo_packets_dropped:7"));
     }
 
     #[test]
@@ -751,5 +1081,96 @@ mod tests {
         assert!(body.contains("\"health\""));
         assert!(body.contains("\"status\": \"warning\""));
         assert!(body.contains("\"recording:No\""));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn timeout_status_with_complete_fields_is_accepted() {
+        let dir = tempfile_dir("status-timeout-valid");
+        let curl = fake_curl(&dir, "HardDiskOK=Ok\nRecordOn=Yes\n", 28, false);
+        let running = AtomicBool::new(true);
+        let body = fetch_endpoint_with_program(
+            &telemetry_config(),
+            "status.cgi",
+            Some(1),
+            &running,
+            curl.as_os_str(),
+        )
+        .expect("complete status timeout");
+        assert!(body.contains("HardDiskOK=Ok"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn timeout_status_with_empty_or_truncated_fields_is_rejected() {
+        for (name, body) in [("empty", ""), ("truncated", "HardDiskOK=Ok\n")] {
+            let dir = tempfile_dir(name);
+            let curl = fake_curl(&dir, body, 28, false);
+            let running = AtomicBool::new(true);
+            let result = fetch_endpoint_with_program(
+                &telemetry_config(),
+                "status.cgi",
+                Some(1),
+                &running,
+                curl.as_os_str(),
+            );
+            assert!(result.is_err(), "{name} response was accepted");
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn info_http_timeout_is_always_an_error() {
+        let dir = tempfile_dir("info-timeout");
+        let curl = fake_curl(&dir, "<HardDiskOK>Ok</HardDiskOK>\n", 28, false);
+        let running = AtomicBool::new(true);
+        let result = fetch_endpoint_with_program(
+            &telemetry_config(),
+            "info.cgi",
+            Some(1),
+            &running,
+            curl.as_os_str(),
+        );
+        assert!(result.is_err());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn long_lived_fetch_stops_promptly_when_worker_is_cancelled() {
+        let dir = tempfile_dir("fetch-cancel");
+        let curl = fake_curl(&dir, "partial", 0, true);
+        let running = Arc::new(AtomicBool::new(true));
+        let worker_running = Arc::clone(&running);
+        let cfg = telemetry_config();
+        let (done_tx, done_rx) = mpsc::channel();
+        thread::spawn(move || {
+            let result = fetch_endpoint_with_program(
+                &cfg,
+                "status.cgi",
+                Some(30),
+                &worker_running,
+                curl.as_os_str(),
+            );
+            done_tx
+                .send(result.map(|_| ()))
+                .expect("send cancellation result");
+        });
+        thread::sleep(Duration::from_millis(100));
+        running.store(false, Ordering::SeqCst);
+        assert!(done_rx.recv_timeout(Duration::from_secs(2)).is_ok());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    fn tempfile_dir(label: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "pdvr_telemetry_{label}_{}_{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        fs::create_dir_all(&path).expect("create fixture directory");
+        path
     }
 }
