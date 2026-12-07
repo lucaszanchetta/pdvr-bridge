@@ -3,7 +3,7 @@
 //! This module owns packet parsing and delivery counters so the binary entry point
 //! only coordinates CLI, telemetry, and transport lifecycle.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{hash_map::Entry, BTreeMap, HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufWriter, Write};
 use std::os::unix::fs::OpenOptionsExt;
@@ -176,17 +176,19 @@ impl Demuxer {
     }
 
     fn writer_for_channel(&mut self, channel_num: u8) -> io::Result<&mut BufWriter<File>> {
-        if !self.writers.contains_key(&channel_num) {
-            let path = self
-                .out_dir
-                .join(format!("{}{}.h264", self.prefix, channel_num));
-            if self.verbose {
-                println!("[open] {}", path.display());
+        match self.writers.entry(channel_num) {
+            Entry::Occupied(entry) => Ok(entry.into_mut()),
+            Entry::Vacant(entry) => {
+                let path = self
+                    .out_dir
+                    .join(format!("{}{}.h264", self.prefix, channel_num));
+                if self.verbose {
+                    println!("[open] {}", path.display());
+                }
+                let file = OpenOptions::new().create(true).append(true).open(path)?;
+                Ok(entry.insert(BufWriter::new(file)))
             }
-            let file = OpenOptions::new().create(true).append(true).open(path)?;
-            self.writers.insert(channel_num, BufWriter::new(file));
         }
-        Ok(self.writers.get_mut(&channel_num).expect("writer exists"))
     }
 
     /// Best-effort FIFO open for a channel.
@@ -397,14 +399,12 @@ impl Demuxer {
                     dropped += 1;
                 }
             }
+        } else if !self.queue_pipe_packet(channel_num, payload) {
+            dropped += 1;
         } else {
-            if !self.queue_pipe_packet(channel_num, payload) {
-                dropped += 1;
-            } else {
-                let (new_delivered, new_dropped) = self.drain_pipe(channel_num);
-                delivered += new_delivered;
-                dropped += new_dropped;
-            }
+            let (new_delivered, new_dropped) = self.drain_pipe(channel_num);
+            delivered += new_delivered;
+            dropped += new_dropped;
         }
         self.account_fifo_result(delivered, dropped);
         (delivered, dropped)

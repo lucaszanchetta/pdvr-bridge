@@ -458,7 +458,7 @@ mod tests {
         fake_curl(&dir, &script);
         with_fake_path(&dir, || {
             let mut cfg = config(&dir, 2, true);
-            cfg.out_dir = out_dir.clone();
+            cfg.out_dir.clone_from(&out_dir);
             cfg.no_recordings = false;
             let mut demux = Demuxer::new(
                 cfg.out_dir.clone(),
